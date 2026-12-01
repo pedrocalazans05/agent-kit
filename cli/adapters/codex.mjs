@@ -39,6 +39,11 @@ function renderCodexAgentToml(ctx, name) {
   } else {
     lines.push(
       '',
+      '[mcp_servers.codebase-memory-mcp]',
+      `command = ${tomlString(ctx.codebaseMemoryBin)}`,
+      'args = ["--tool-profile=analysis"]',
+      'enabled_tools = ["trace_path", "search_graph", "get_code_snippet", "detect_changes", "get_architecture"]',
+      '',
       '[mcp_servers.memory-decisions]',
       `command = ${tomlString(ctx.npxCmd)}`,
       'args = ["-y", "@modelcontextprotocol/server-memory"]',
@@ -57,6 +62,7 @@ function buildCodexTomlSections(ctx) {
       render: (enabled) => [
         '[mcp_servers.codebase-memory-mcp]',
         `enabled = ${enabled}`,
+        'enabled_tools = ["get_architecture", "search_graph"]',
         `command = ${tomlString(ctx.codebaseMemoryBin)}`,
         'args = ["--tool-profile=analysis"]',
       ].join('\n'),

@@ -8,7 +8,15 @@
     "codebase-memory-mcp": {
       "transport": "stdio",
       "args": ["--tool-profile=analysis"],
-      "roles": ["main", "dev", "reviewer", "design"],
+      "roles": ["main", "dev", "reviewer"],
+      "mainEnabledTools": ["get_architecture", "search_graph"],
+      "subagentEnabledTools": [
+        "trace_path",
+        "search_graph",
+        "get_code_snippet",
+        "detect_changes",
+        "get_architecture"
+      ],
       "codexDefaultEnabled": false
     },
     "memory-decisions": {

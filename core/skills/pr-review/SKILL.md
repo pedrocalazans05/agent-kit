@@ -47,7 +47,7 @@ jq '{scope, beads: .beads, opengrep: {in_diff: .opengrep.in_diff, pre_existing: 
 ```
 
 What the script automatically handles (strictly stateless & fast — **never** spawns LSP daemons):
-- Discovers `git`, `gh`, `bd`, `opengrep`, `trivy`, `rg`, `ast-grep`, `ctags`, `difft`, `cargo-nextest`, and `sccache` on Windows (including nested WinGet package folders).
+- Discovers `git`, `gh`, `bd`, `opengrep`, `trivy`, `rg`, `ast-grep`, `ctags`, `cargo-nextest`, and `sccache` on Windows (including nested WinGet package folders).
 - When `.beads/` exists (zero subprocess cost when absent), safely validates `.beads/` and queries `bd --readonly --no-color` to include `beads.linked_issue` (`title`, `description`, `acceptance_criteria`, redacted for secrets).
 - Uses **`git diff -W` (`--function-context`)** by default (opt-out: `--no-function-context`) so every hunk includes its enclosing function without extra `read_file` trips.
 - Generates fast stateless **`ctags` symbol outlines** for changed files `> 400` lines (`< 50ms`/file).
@@ -56,25 +56,26 @@ What the script automatically handles (strictly stateless & fast — **never** s
 - Runs **Trivy** `secret` scanning on changed files and diff lines (with **all raw secret values redacted** across `+`, `-`, and `-W` context lines), plus `vuln` scanning if lockfiles/manifests changed, and `config` scanning if Dockerfiles/IaC changed.
 - Collects recent `git log -n 3 --oneline` history on changed files for Chesterton's fence context.
 
+> **Rigid Boundary (`collect_review_context.mjs` vs standalone scanners):** Never re-run `opengrep`, `trivy`, or `ctags` manually in `reviewer` on files already covered by `full_report_path`—only re-run after scope changes or for specialized scans (e.g., SBOM/container image).
+
 ## 2. Expand Cross-File Context (Symbol-First & Batched)
 
 After inspecting the collector summary and `full_report_path`:
 1. **Avoid keyhole reads on large files (`> 1,000` lines):** Use `file_outlines` from the collector (or `C:\Users\Pedro\agent-kit\core\scripts\lsp-ctl.cmd outline <file>`) + `-W` diff, then batch **parallel `read_file` calls of 400–800 lines** covering enclosing invariants. For files `<= 1,000` lines, read the whole file in 1–2 calls.
-2. **Trace callers, types & structural diffs:**
+2. **Trace callers & types (Rigid Tool Boundaries):**
+   - `codebase-memory-mcp` vs `lsp-ctl`: use `codebase-memory-mcp` for architecture & multi-hop impact on indexed repos; use `lsp-ctl` (`outline`, `hover`, `def`/`refs`—never `diag`) only for inferred types (`hover`), unindexed/dirty code, or strict type disambiguation.
+   - `ast-grep` vs `opengrep` vs `rg`: use `opengrep` strictly for security SAST (`D:\Development\opengrep-rules` + dataflow/taint); `rg` for literal text, strings, configs, logs, and unique names; `ast-grep` only for multi-line calls, comment/string collision avoidance, or structural refactoring.
    ```powershell
    $lsp = "C:\Users\Pedro\agent-kit\core\scripts\lsp-ctl.cmd"
 
-   # Syntax-aware AST call-site lookup (always use ast-grep, never deprecated sg)
+   # Syntax-aware AST call-site lookup (multi-line calls / comment-safe; never deprecated sg)
    ast-grep run -l ts -p 'myChangedFn($$$ARGS)' .
 
    # Semantic cross-file references / definition / inferred type (on-demand LSP daemon)
    & $lsp refs path/to/file.rs:142 --symbol myChangedFn --limit 40
    & $lsp hover path/to/file.rs:142 --symbol myChangedFn
 
-   # Structural AST diff for complex merges/refactors
-   $env:GIT_EXTERNAL_DIFF = "difft"; git diff HEAD~1..HEAD -- path/to/file
-
-   # Fast literal/text lookup
+   # Fast literal/text lookup (strings, configs, logs, unique names)
    rg -n "myChangedSymbol" .
    ```
 3. **Check historical intent when code looks unusual:**

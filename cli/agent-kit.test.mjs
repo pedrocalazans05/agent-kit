@@ -9,7 +9,7 @@ import { installClaude } from './adapters/claude.mjs';
 import { installCodex } from './adapters/codex.mjs';
 import { parseCliArgs, runDoctor } from './agent-kit.mjs';
 import { parseDotEnv, resolveRuntimeContext } from './lib/env.mjs';
-import { mergeTomlSections, syncManagedBlock, writeTextIfChanged } from './lib/fs-safe.mjs';
+import { ensureDirLink, mergeTomlSections, syncManagedBlock, writeTextIfChanged } from './lib/fs-safe.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -57,7 +57,7 @@ test('writeTextIfChanged creates backups on update, skips on identical content, 
   assert.equal(noBak.backupPath, null);
 });
 
-test('antigravity adapter merges mcp_config.json, fixes design.md memory path, injects key, and is idempotent', (t) => {
+test('antigravity adapter merges mcp_config.json, isolates design.md, scopes skills & codebase-memory-mcp, and is idempotent', (t) => {
   const home = makeTempHome(t);
   const geminiConfigDir = path.join(home, '.gemini', 'config');
   const agentsSkillsDir = path.join(home, '.agents', 'skills');
@@ -66,6 +66,12 @@ test('antigravity adapter merges mcp_config.json, fixes design.md memory path, i
     path.join(geminiConfigDir, 'mcp_config.json'),
     JSON.stringify({ customKey: 'keep-me', mcpServers: { other: { command: 'echo' } } }, null, 2),
   );
+
+  // Pre-seed ~/.agents/skills with an agent-kit-owned link AND a user-owned skill
+  const userSkillDir = path.join(agentsSkillsDir, 'my-custom-skill');
+  fs.mkdirSync(userSkillDir, { recursive: true });
+  fs.writeFileSync(path.join(userSkillDir, 'SKILL.md'), 'user skill', 'utf8');
+  ensureDirLink(path.join(REPO_ROOT, 'core', 'skills', 'trivy'), path.join(agentsSkillsDir, 'trivy'));
 
   const ctx = resolveRuntimeContext({
     repoRoot: REPO_ROOT,
@@ -81,18 +87,52 @@ test('antigravity adapter merges mcp_config.json, fixes design.md memory path, i
   assert.equal(mcpCfg.customKey, 'keep-me');
   assert.deepEqual(mcpCfg.mcpServers.other, { command: 'echo' });
   assert.equal(mcpCfg.mcpServers['memory-decisions'].env.MEMORY_FILE_PATH, path.join(home, '.agent-memory', 'memory-decisions.jsonl'));
+  assert.deepEqual(mcpCfg.mcpServers['codebase-memory-mcp'].enabledTools, ['get_architecture', 'search_graph']);
 
   const designMd = fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'design.md'), 'utf8');
+  assert.ok(designMd.includes('inheritMcp: false'));
+  assert.ok(!designMd.includes('codebase-memory-mcp'));
+  assert.ok(designMd.includes('name: shadcn'));
   assert.ok(designMd.includes('Bearer dummy-ctx7-key'));
   assert.ok(designMd.includes(JSON.stringify(path.join(home, '.agent-memory', 'memory-decisions.jsonl'))));
   assert.ok(!designMd.includes('.gemini\\config\\memory-decisions.jsonl'));
 
   const devMd = fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'dev.md'), 'utf8');
   assert.ok(devMd.includes('invoke_subagent'));
-  assert.ok(fs.existsSync(path.join(agentsSkillsDir, 'trivy', 'SKILL.md')));
+  assert.ok(devMd.includes('enabledTools: [trace_path, search_graph, get_code_snippet, detect_changes, get_architecture]'));
+
+  const reviewerMd = fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents', 'reviewer.md'), 'utf8');
+  assert.ok(reviewerMd.includes('enabledTools: [trace_path, search_graph, get_code_snippet, detect_changes, get_architecture]'));
+
+  // Plugin skills strictly scoped; ~/.agents/skills cleaned of agent-kit links while preserving user skills
+  assert.ok(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills', 'trivy', 'SKILL.md')));
+  assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills', 'pr-review')), false);
+  assert.ok(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents', 'skills', 'pr-review', 'SKILL.md')));
+  assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'skills')), false);
+  assert.equal(fs.existsSync(path.join(agentsSkillsDir, 'trivy')), false);
+  assert.equal(fs.existsSync(path.join(agentsSkillsDir, 'beads')), false);
+  assert.equal(fs.readFileSync(path.join(userSkillDir, 'SKILL.md'), 'utf8'), 'user skill');
 
   const second = installAntigravity(ctx, { geminiConfigDir, agentsSkillsDir });
   assert.ok(second.results.every((r) => r.status === 'unchanged'));
+});
+
+test('antigravity adapter removes ~/.agents/skills if it is a direct junction to core/skills', (t) => {
+  const home = makeTempHome(t);
+  const geminiConfigDir = path.join(home, '.gemini', 'config');
+  const agentsSkillsDir = path.join(home, '.agents', 'skills');
+  ensureDirLink(path.join(REPO_ROOT, 'core', 'skills'), agentsSkillsDir);
+
+  const ctx = resolveRuntimeContext({
+    repoRoot: REPO_ROOT,
+    homeDir: home,
+    env: {},
+    dotEnv: { CONTEXT7_API_KEY: 'dummy-ctx7-key' },
+  });
+
+  installAntigravity(ctx, { geminiConfigDir, agentsSkillsDir });
+  assert.equal(fs.existsSync(agentsSkillsDir), false);
+  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'core', 'skills', 'trivy', 'SKILL.md')));
 });
 
 test('codex adapter preserves user TOML sections/enabled flags, updates hooks & AGENTS.md, and is idempotent', (t) => {
@@ -133,7 +173,14 @@ url = "https://old.example"
   assert.ok(toml.includes('[hooks.state]'));
   // Preserved user's enabled = true on context7 while defaulting new MCPs to false
   assert.match(toml, /\[mcp_servers\.context7\][\s\S]*enabled = true/);
-  assert.match(toml, /\[mcp_servers\.codebase-memory-mcp\][\s\S]*enabled = false/);
+  assert.match(toml, /\[mcp_servers\.codebase-memory-mcp\][\s\S]*enabled = false[\s\S]*enabled_tools = \["get_architecture", "search_graph"\]/);
+
+  const devToml = fs.readFileSync(path.join(codexDir, 'agents', 'dev.toml'), 'utf8');
+  assert.ok(devToml.includes('enabled_tools = ["trace_path", "search_graph", "get_code_snippet", "detect_changes", "get_architecture"]'));
+  const reviewerToml = fs.readFileSync(path.join(codexDir, 'agents', 'reviewer.toml'), 'utf8');
+  assert.ok(reviewerToml.includes('enabled_tools = ["trace_path", "search_graph", "get_code_snippet", "detect_changes", "get_architecture"]'));
+  const designToml = fs.readFileSync(path.join(codexDir, 'agents', 'design.toml'), 'utf8');
+  assert.ok(!designToml.includes('codebase-memory-mcp'));
 
   const agentsMd = fs.readFileSync(path.join(codexDir, 'AGENTS.md'), 'utf8');
   assert.ok(agentsMd.startsWith('# User Custom Header\n\nKeep this.'));
@@ -182,6 +229,7 @@ test('claude adapter preserves settings.json env and .claude.json metadata, link
   const claudeJson = JSON.parse(fs.readFileSync(claudeJsonPath, 'utf8'));
   assert.equal(claudeJson.machineID, 'abc-123');
   assert.equal(claudeJson.mcpServers.context7.headers.Authorization, 'Bearer dummy-ctx7-key');
+  assert.deepEqual(claudeJson.mcpServers['codebase-memory-mcp'].enabledTools, ['get_architecture', 'search_graph']);
 
   const reviewerMd = fs.readFileSync(path.join(claudeDir, 'agents', 'reviewer.md'), 'utf8');
   assert.ok(reviewerMd.includes('disallowedTools: Edit, Write'));

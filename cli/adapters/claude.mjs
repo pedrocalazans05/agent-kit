@@ -113,6 +113,7 @@ export function installClaude(ctx, opts = {}) {
           'codebase-memory-mcp': {
             command: ctx.codebaseMemoryBin,
             args: ['--tool-profile=analysis'],
+            enabledTools: ['get_architecture', 'search_graph'],
           },
           'memory-decisions': {
             command: ctx.npxCmd,

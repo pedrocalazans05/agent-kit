@@ -6,8 +6,9 @@ trigger: always_on
 
 Separe estritamente o uso dos dois servidores MCP de memória:
 
-1. **`codebase-memory-mcp` = Código (somente leitura em todos os agentes):**
-   - Use para estrutura de código, símbolos, grafos de chamadas (`search_graph`, `trace_path`, `get_code_snippet`, `detect_changes`, `get_architecture`).
+1. **`codebase-memory-mcp` = Código (somente leitura em todos os agentes; ausente em `design`):**
+   - Use para arquitetura e impacto multi-hop em repositórios indexados (**Agente principal:** `get_architecture`, `search_graph`; **`dev` e `reviewer`:** `trace_path`, `search_graph`, `get_code_snippet`, `detect_changes`, `get_architecture`; **`design`:** desabilitado).
+   - **Fronteira `codebase-memory-mcp` vs `lsp-ctl`:** Use `codebase-memory-mcp` para arquitetura e impacto multi-hop em repositórios indexados; use `lsp-ctl` (`outline`, `hover`, `def`/`refs`) apenas para tipos inferidos (`hover`), código não indexado/sujo ou desambiguação estrita de tipos.
    - **Nunca** armazene regras de negócio ou preferências aqui.
 
 2. **`memory-decisions` (`@modelcontextprotocol/server-memory`) = Regras de negócio, decisões de arquitetura e preferências do projeto:**

@@ -20,7 +20,6 @@ const DOCTOR_TOOLS = [
   { name: 'jq', required: false, installWin: 'winget install jqlang.jq' },
   { name: 'ast-grep', required: false, installWin: 'winget install ast-grep.ast-grep' },
   { name: 'ctags', required: false, installWin: 'winget install UniversalCtags.Ctags' },
-  { name: 'difft', required: false, installWin: 'winget install Wilfred.difftastic' },
   { name: 'trivy', required: false, installWin: 'winget install AquaSecurity.Trivy' },
   { name: 'opengrep', required: false, installWin: 'https://github.com/opengrep/opengrep/releases' },
   { name: 'bd', required: false, installWin: 'https://github.com/steveyegge/beads/releases' },
@@ -140,7 +139,7 @@ function printInstallReports(reports, dryRun) {
     for (const w of rep.warnings) {
       console.log(`  WARN: ${w}`);
     }
-    const counts = { created: 0, updated: 0, unchanged: 0 };
+    const counts = { created: 0, updated: 0, unchanged: 0, removed: 0 };
     for (const r of rep.results) {
       counts[r.status] = (counts[r.status] || 0) + 1;
       if (r.status !== 'unchanged') {
@@ -148,7 +147,8 @@ function printInstallReports(reports, dryRun) {
         console.log(`  ${r.status.toUpperCase()}: ${r.path}${bak}`);
       }
     }
-    console.log(`  Summary: ${counts.created} created, ${counts.updated} updated, ${counts.unchanged} unchanged`);
+    const removedPart = counts.removed > 0 ? `, ${counts.removed} removed` : '';
+    console.log(`  Summary: ${counts.created} created, ${counts.updated} updated, ${counts.unchanged} unchanged${removedPart}`);
   }
 }
 

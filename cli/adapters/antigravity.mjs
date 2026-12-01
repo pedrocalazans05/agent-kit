@@ -21,7 +21,66 @@ function adaptDevBodyForAntigravity(body) {
     );
 }
 
-function renderMcpFrontmatterBlock(ctx, { includeShadcn = false } = {}) {
+function isPathInsideOrEqual(baseDir, candidatePath) {
+  const normBase = path.resolve(baseDir).replace(/^\\\\\?\\/, '').toLowerCase();
+  const normCandidate = path.resolve(candidatePath).replace(/^\\\\\?\\/, '').toLowerCase();
+  return normCandidate === normBase || normCandidate.startsWith(normBase + path.sep);
+}
+
+function readLinkTargetResolved(linkPath) {
+  const rawTarget = fs.readlinkSync(linkPath).replace(/^\\\\\?\\/, '');
+  return path.resolve(path.dirname(linkPath), rawTarget);
+}
+
+function cleanupOwnedSkillsLinks(skillsSrcDir, agentsSkillsDir, opts = {}) {
+  const { dryRun = false } = opts;
+  const removed = [];
+  let rootStat;
+  try {
+    rootStat = fs.lstatSync(agentsSkillsDir);
+  } catch {
+    return removed;
+  }
+
+  if (rootStat.isSymbolicLink()) {
+    try {
+      const target = readLinkTargetResolved(agentsSkillsDir);
+      if (isPathInsideOrEqual(skillsSrcDir, target)) {
+        if (!dryRun) fs.unlinkSync(agentsSkillsDir);
+        removed.push({ path: agentsSkillsDir, status: 'removed', backupPath: null });
+      }
+    } catch {
+      // Ignore unreadable links
+    }
+    return removed;
+  }
+
+  if (!rootStat.isDirectory()) return removed;
+
+  for (const entry of fs.readdirSync(agentsSkillsDir, { withFileTypes: true })) {
+    const entryPath = path.join(agentsSkillsDir, entry.name);
+    let entryStat;
+    try {
+      entryStat = fs.lstatSync(entryPath);
+    } catch {
+      continue;
+    }
+    if (!entryStat.isSymbolicLink()) continue;
+    try {
+      const target = readLinkTargetResolved(entryPath);
+      if (isPathInsideOrEqual(skillsSrcDir, target)) {
+        if (!dryRun) fs.unlinkSync(entryPath);
+        removed.push({ path: entryPath, status: 'removed', backupPath: null });
+      }
+    } catch {
+      // Ignore unreadable links
+    }
+  }
+
+  return removed;
+}
+
+function renderMcpFrontmatterBlock(ctx, { includeShadcn = false, includeCodebaseMemory = true } = {}) {
   const lines = ['mcpServers:'];
   if (includeShadcn) {
     lines.push(
@@ -45,10 +104,15 @@ function renderMcpFrontmatterBlock(ctx, { includeShadcn = false } = {}) {
       `      Authorization: ${yamlDoubleQuoted(`Bearer ${ctx.context7ApiKey}`)}`,
     );
   }
+  if (includeCodebaseMemory) {
+    lines.push(
+      `  - name: codebase-memory-mcp`,
+      `    command: ${yamlDoubleQuoted(ctx.codebaseMemoryBin)}`,
+      '    args: ["--tool-profile=analysis"]',
+      '    enabledTools: [trace_path, search_graph, get_code_snippet, detect_changes, get_architecture]',
+    );
+  }
   lines.push(
-    `  - name: codebase-memory-mcp`,
-    `    command: ${yamlDoubleQuoted(ctx.codebaseMemoryBin)}`,
-    '    args: ["--tool-profile=analysis"]',
     '  - name: memory-decisions',
     `    command: ${yamlDoubleQuoted(ctx.npxCmd)}`,
     '    args: ["-y", "@modelcontextprotocol/server-memory"]',
@@ -60,7 +124,10 @@ function renderMcpFrontmatterBlock(ctx, { includeShadcn = false } = {}) {
 }
 
 function renderAntigravityAgentMd(ctx, name) {
-  const mcpBlock = renderMcpFrontmatterBlock(ctx, { includeShadcn: name === 'design' });
+  const mcpBlock = renderMcpFrontmatterBlock(ctx, {
+    includeShadcn: name === 'design',
+    includeCodebaseMemory: name !== 'design',
+  });
 
   if (name === 'dev') {
     const frontmatter = [
@@ -123,7 +190,7 @@ function renderAntigravityAgentMd(ctx, name) {
     'mainAgent: false',
     'subagent: true',
     'inheritCustomizations: true',
-    'inheritMcp: true',
+    'inheritMcp: false',
     'excludeDefaultComponents: false',
     'tools:',
     '  - read_file',
@@ -161,6 +228,7 @@ export function installAntigravity(ctx, opts = {}) {
           'codebase-memory-mcp': {
             command: ctx.codebaseMemoryBin,
             args: ['--tool-profile=analysis'],
+            enabledTools: ['get_architecture', 'search_graph'],
           },
           'memory-decisions': {
             command: ctx.npxCmd,
@@ -184,22 +252,14 @@ export function installAntigravity(ctx, opts = {}) {
     results.push(writeTextIfChanged(path.join(rulesTargetDir, file), resolved, opts));
   }
 
-  // 3. Link core/skills/* -> ~/.agents/skills/*
+  // 3. Remove any agent-kit-owned skill links from ~/.agents/skills (skills are scoped per-plugin)
   const skillsSrcDir = path.join(ctx.repoRoot, 'core', 'skills');
   const skillNames = fs
     .readdirSync(skillsSrcDir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => d.name)
     .sort();
-  for (const skill of skillNames) {
-    results.push(
-      ensureDirLink(
-        path.join(skillsSrcDir, skill),
-        path.join(agentsSkillsDir, skill),
-        opts,
-      ),
-    );
-  }
+  results.push(...cleanupOwnedSkillsLinks(skillsSrcDir, agentsSkillsDir, opts));
 
   // 4. Link plugin hooks/scripts/skills & render plugins/{dev,reviewer,design}/agents/*.md + hooks.json
   const devAgentsDir = path.join(geminiConfigDir, 'plugins', 'dev', 'agents');
