@@ -3,21 +3,27 @@ import path from 'node:path';
 import { ensureDirLink, writeJsonMerged, writeTextIfChanged } from '../lib/fs-safe.mjs';
 import { readAgentBody, resolvePortableText, yamlDoubleQuoted } from '../lib/render.mjs';
 
-const ANTIGRAVITY_DEV_SUBAGENT_SECTION = `- **\`invoke_subagent\` / \`manage_subagents\` (Single-Owner Review Gate & Handoff):**
-  - **\`reviewer\` (mandatory adversarial audit on non-trivial code changes):** Always invoke \`reviewer\` over the **complete final task scope** (\`working\`, \`branch\`, or \`range <base>..<head>\`—never a partial subset). Keep the **Handoff Packet neutral ("blind review")**: pass only exact repo path, scope/SHA range, active Bead ID (if tracked via \`bd\`), and requirement/acceptance criteria—**do not** frame conclusions persuasively ("all edge cases covered", "100% safe") so \`reviewer\` audits independently without anchoring bias.
-  - **Batching & scope discipline:** Avoid dumping > 3–4 unrelated PRs or > 15–20 modified files into a single \`reviewer\` pass; split large multi-PR batches by logical group (or run a dedicated conflict-resolution audit for large merges).
-  - If \`reviewer\` returns \`REQUEST CHANGES\` or \`BLOCK\`, fix all confirmed defects, re-verify, and **reuse the exact same \`reviewer\` via \`send_message\`** (never spawn a second fresh \`reviewer\`) until reaching \`APPROVE\` or \`APPROVE WITH MINOR NOTES\` (cap at 2 review cycles; escalate unresolved blockers to the main agent).
-  - Always include the **Reviewer Audit Block** in your Final Report (\`Reviewer Conversation ID\`, \`Audited Scope / Final SHA\`, \`Verdict\`, \`Summary\`) so the main agent can verify coverage without running a redundant second review.`;
+const DEV_SKILLS = ['ast-grep', 'beads', 'lsp-cli', 'opengrep', 'perf-bench', 'postgres-cli', 'trivy'];
+const REVIEWER_SKILLS = ['pr-review'];
+const DESIGN_SKILLS = ['figma', 'toolcraft'];
 
-function adaptDevBodyForAntigravity(body) {
+const ANTIGRAVITY_DEV_SUBAGENT_SECTION = `- **\`invoke_subagent\` / \`manage_subagents\` (Tiered Risk-Based Review Gate):**
+  - **Tier 1 — Trivial (\`<= 20\` changed lines, single local fix/config/docs, no new contracts or security surface):** Verify directly with targeted checks; no \`reviewer\` subagent needed.
+  - **Tier 2 — Low Risk (\`<= 3\` modified files, all relevant tests/typechecks pass, and zero critical \`risk_signals\` from \`collect_review_context.mjs\` — i.e., no auth/security, secrets, SQL/migrations, lockfiles/manifests, IaC/Docker, concurrency/crypto, or public API breaking changes):** Self-verify using \`node C:\\Users\\Pedro\\agent-kit\\core\\skills\\pr-review\\scripts\\collect_review_context.mjs --repo . --mode working\` + native checks/tests and report \`Review Tier: Low Risk (self-verified)\` with observed evidence; no \`reviewer\` subagent needed.
+  - **Tier 3 — High Risk (\`reviewer\` mandatory):** Any change with \`> 3\` files, \`> 150\` lines in core logic, any critical \`risk_signal\`, public contract/schema change, or explicit user audit request. Always invoke \`reviewer\` over the **complete final task scope** (\`working\`, \`branch\`, or \`range <base>..<head>\`—never a partial subset). Keep the **Handoff Packet neutral ("blind review")**: pass only exact repo path, scope/SHA range, active Bead ID (if tracked via \`bd\`), and requirement/acceptance criteria—**do not** frame conclusions persuasively ("all edge cases covered", "100% safe") so \`reviewer\` audits independently without anchoring bias.
+  - **Batching & scope discipline:** Avoid dumping > 3–4 unrelated PRs or > 15–20 modified files into a single \`reviewer\` pass; split large multi-PR batches by logical group (or run a dedicated conflict-resolution audit for large merges).
+  - **Single-Owner Review Gate (Tier 3):** If \`reviewer\` returns \`REQUEST CHANGES\` or \`BLOCK\`, fix all confirmed defects, re-verify, and **reuse the exact same \`reviewer\` via \`send_message\`** (never spawn a second fresh \`reviewer\`) until reaching \`APPROVE\` or \`APPROVE WITH MINOR NOTES\` (cap at 2 review cycles; escalate unresolved blockers to the main agent).
+  - Include the **Reviewer Audit Block** (\`Reviewer Conversation ID\`, \`Audited Scope / Final SHA\`, \`Verdict\`, \`Summary\`) on Tier 3 changes (or \`Review Tier: Low Risk (self-verified)\` / \`Trivial\` verification on Tier 1–2) so the main agent can verify coverage without running a redundant second review.`;
+
+function adaptDevBodyForAntigravity(body, ctx) {
   return body
     .replace(
-      /^- \*\*Handoff for isolated review:\*\*.*$/m,
-      ANTIGRAVITY_DEV_SUBAGENT_SECTION,
+      /^- \*\*Handoff for isolated review:\*\*[^\r\n]*(?:\r?\n[ \t]+[^\r\n]+)*/m,
+      resolvePortableText(ANTIGRAVITY_DEV_SUBAGENT_SECTION, ctx),
     )
     .replace(
       /^- \*\*Handoff Packet:\*\*.*$/m,
-      '- **Reviewer Audit Block (mandatory for non-trivial code changes):** `Reviewer Conversation ID`, `Audited Scope / Final SHA`, `Verdict` (`APPROVE` | `APPROVE WITH MINOR NOTES`), and concise summary of checks/resolved findings.',
+      '- **Verification / Reviewer Gate:** For Tier 1–2, report `Review Tier: Trivial` or `Review Tier: Low Risk (self-verified)` with `collect_review_context.mjs` signals and observed checks. For Tier 3 (mandatory `reviewer`), include the **Reviewer Audit Block** (`Reviewer Conversation ID`, `Audited Scope / Final SHA`, `Verdict` (`APPROVE` | `APPROVE WITH MINOR NOTES`), and concise summary of checks/resolved findings).',
     );
 }
 
@@ -155,7 +161,7 @@ function renderAntigravityAgentMd(ctx, name) {
       mcpBlock,
       '---',
     ].join('\n');
-    const body = adaptDevBodyForAntigravity(readAgentBody(ctx, 'dev'));
+    const body = adaptDevBodyForAntigravity(readAgentBody(ctx, 'dev'), ctx);
     return `${frontmatter}\n\n${body.trimEnd()}\n`;
   }
 
@@ -192,6 +198,8 @@ function renderAntigravityAgentMd(ctx, name) {
     'inheritCustomizations: true',
     'inheritMcp: false',
     'excludeDefaultComponents: false',
+    'skills:',
+    '  - ./skills',
     'tools:',
     '  - read_file',
     '  - edit_file',
@@ -262,11 +270,14 @@ export function installAntigravity(ctx, opts = {}) {
   results.push(...cleanupOwnedSkillsLinks(skillsSrcDir, agentsSkillsDir, opts));
 
   // 4. Link plugin hooks/scripts/skills & render plugins/{dev,reviewer,design}/agents/*.md + hooks.json
+  const availableSkills = new Set(skillNames);
   const devAgentsDir = path.join(geminiConfigDir, 'plugins', 'dev', 'agents');
   results.push(ensureDirLink(path.join(ctx.repoRoot, 'core', 'hooks'), path.join(devAgentsDir, 'hooks'), opts));
   results.push(ensureDirLink(path.join(ctx.repoRoot, 'core', 'scripts'), path.join(devAgentsDir, 'scripts'), opts));
-  for (const skill of skillNames.filter((s) => s !== 'pr-review')) {
-    results.push(ensureDirLink(path.join(skillsSrcDir, skill), path.join(devAgentsDir, 'skills', skill), opts));
+  for (const skill of DEV_SKILLS) {
+    if (availableSkills.has(skill)) {
+      results.push(ensureDirLink(path.join(skillsSrcDir, skill), path.join(devAgentsDir, 'skills', skill), opts));
+    }
   }
 
   const hooksJson = {
@@ -298,13 +309,18 @@ export function installAntigravity(ctx, opts = {}) {
   );
 
   const reviewerAgentsDir = path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents');
-  results.push(
-    ensureDirLink(
-      path.join(skillsSrcDir, 'pr-review'),
-      path.join(reviewerAgentsDir, 'skills', 'pr-review'),
-      opts,
-    ),
-  );
+  for (const skill of REVIEWER_SKILLS) {
+    if (availableSkills.has(skill)) {
+      results.push(ensureDirLink(path.join(skillsSrcDir, skill), path.join(reviewerAgentsDir, 'skills', skill), opts));
+    }
+  }
+
+  const designAgentsDir = path.join(geminiConfigDir, 'plugins', 'design', 'agents');
+  for (const skill of DESIGN_SKILLS) {
+    if (availableSkills.has(skill)) {
+      results.push(ensureDirLink(path.join(skillsSrcDir, skill), path.join(designAgentsDir, 'skills', skill), opts));
+    }
+  }
 
   for (const agentName of ['dev', 'reviewer', 'design']) {
     const agentPath = path.join(geminiConfigDir, 'plugins', agentName, 'agents', `${agentName}.md`);

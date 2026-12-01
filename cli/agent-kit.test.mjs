@@ -99,16 +99,40 @@ test('antigravity adapter merges mcp_config.json, isolates design.md, scopes ski
 
   const devMd = fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'dev.md'), 'utf8');
   assert.ok(devMd.includes('invoke_subagent'));
+  assert.ok(devMd.includes('Tier 2 — Low Risk'));
+  assert.ok(devMd.includes('Tier 3 — High Risk'));
+  assert.ok(!devMd.includes('Do not invoke an in-chat reviewer'));
+  assert.equal(devMd.match(/Tier 1 — Trivial/g)?.length, 1);
+  assert.equal(devMd.match(/Tier 2 — Low Risk/g)?.length, 1);
+  assert.equal(devMd.match(/Tier 3 — High Risk/g)?.length, 1);
   assert.ok(devMd.includes('enabledTools: [trace_path, search_graph, get_code_snippet, detect_changes, get_architecture]'));
+
+  assert.ok(designMd.includes('skills:\n  - ./skills'));
+  assert.ok(!designMd.includes('### 1. Figma'));
+  assert.ok(!designMd.includes('### 4. Toolcraft'));
+  assert.ok(!designMd.includes('composeToolcraftApp'));
+  assert.ok(!designMd.includes('defineToolcraft'));
 
   const reviewerMd = fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents', 'reviewer.md'), 'utf8');
   assert.ok(reviewerMd.includes('enabledTools: [trace_path, search_graph, get_code_snippet, detect_changes, get_architecture]'));
 
   // Plugin skills strictly scoped; ~/.agents/skills cleaned of agent-kit links while preserving user skills
+  const devSkills = fs.readdirSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills')).sort();
+  assert.deepEqual(devSkills, ['ast-grep', 'beads', 'lsp-cli', 'opengrep', 'perf-bench', 'postgres-cli', 'trivy']);
   assert.ok(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills', 'trivy', 'SKILL.md')));
   assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills', 'pr-review')), false);
+  assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills', 'figma')), false);
+  assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills', 'toolcraft')), false);
+
+  const reviewerSkills = fs.readdirSync(path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents', 'skills')).sort();
+  assert.deepEqual(reviewerSkills, ['pr-review']);
   assert.ok(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents', 'skills', 'pr-review', 'SKILL.md')));
-  assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'skills')), false);
+
+  const designSkills = fs.readdirSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'skills')).sort();
+  assert.deepEqual(designSkills, ['figma', 'toolcraft']);
+  assert.ok(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'skills', 'figma', 'SKILL.md')));
+  assert.ok(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'skills', 'toolcraft', 'SKILL.md')));
+
   assert.equal(fs.existsSync(path.join(agentsSkillsDir, 'trivy')), false);
   assert.equal(fs.existsSync(path.join(agentsSkillsDir, 'beads')), false);
   assert.equal(fs.readFileSync(path.join(userSkillDir, 'SKILL.md'), 'utf8'), 'user skill');
@@ -233,7 +257,14 @@ test('claude adapter preserves settings.json env and .claude.json metadata, link
 
   const reviewerMd = fs.readFileSync(path.join(claudeDir, 'agents', 'reviewer.md'), 'utf8');
   assert.ok(reviewerMd.includes('disallowedTools: Edit, Write'));
+  assert.ok(reviewerMd.includes('Skill'));
+  const claudeDesignMd = fs.readFileSync(path.join(claudeDir, 'agents', 'design.md'), 'utf8');
+  assert.ok(claudeDesignMd.includes('Skill'));
+  assert.ok(!claudeDesignMd.includes('composeToolcraftApp'));
+  assert.ok(!claudeDesignMd.includes('### 1. Figma'));
   assert.ok(fs.existsSync(path.join(claudeDir, 'skills', 'beads', 'SKILL.md')));
+  assert.ok(fs.existsSync(path.join(claudeDir, 'skills', 'figma', 'SKILL.md')));
+  assert.ok(fs.existsSync(path.join(claudeDir, 'skills', 'toolcraft', 'SKILL.md')));
 
   const second = installClaude(ctx, { claudeDir, claudeJsonPath });
   assert.ok(second.results.every((r) => r.status === 'unchanged'));

@@ -9,11 +9,14 @@ import { fileURLToPath } from 'node:url';
 
 import {
   buildSearchDirs,
+  estimateSymbolEndLine,
+  findMatchingSymbol,
   formatOutlineLines,
   parseFileLineCol,
   resolveColumnOnLine,
   resolveExecutable,
   runCtagsOutline,
+  runCtagsSnippet,
 } from './lsp-ctl.mjs';
 
 const SCRIPT_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'lsp-ctl.mjs');
@@ -305,6 +308,157 @@ describe('lsp-ctl unit tests', () => {
         const exeOnly = resolveExecutable('dummy-tool', [tmpDir], { exeOnly: true });
         assert.equal(exeOnly, null);
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('findMatchingSymbol and estimateSymbolEndLine handle exact, scope.name, case-insensitive, brace, and indent boundaries', () => {
+    const syms = [
+      { kind: 'struct', name: 'Foo', scope: null, line: 1, end: null },
+      { kind: 'function', name: 'run', scope: 'Foo', line: 3, end: null },
+      { kind: 'function', name: 'helper', scope: null, line: 8, end: null },
+    ];
+    assert.equal(findMatchingSymbol(syms, 'run')?.scope, 'Foo');
+    assert.equal(findMatchingSymbol(syms, 'Foo.run')?.name, 'run');
+    assert.equal(findMatchingSymbol(syms, 'foo.RUN')?.name, 'run');
+    assert.equal(findMatchingSymbol(syms, 'missing'), null);
+
+    // Brace boundary fallback when ctags omits end
+    const rsLines = [
+      'struct Foo {',
+      '  x: i32',
+      '  fn run(&self) {',
+      '    let s = "}";',
+      '    self.x',
+      '  }',
+      '}',
+      'fn helper() { }',
+    ];
+    assert.equal(estimateSymbolEndLine(rsLines, syms, syms[1]), 6);
+
+    // Indentation boundary fallback (Python) when ctags omits end
+    const pyLines = [
+      'def compute(a, b):',
+      '    total = a + b',
+      '    return total',
+      '',
+      'def next_fn():',
+      '    pass',
+    ];
+    const pySyms = [
+      { kind: 'function', name: 'compute', scope: null, line: 1, end: null },
+      { kind: 'function', name: 'next_fn', scope: null, line: 5, end: null },
+    ];
+    assert.equal(estimateSymbolEndLine(pyLines, pySyms, pySyms[0]), 3);
+  });
+
+  it('runCtagsSnippet and CLI `snippet` extract numbered lines with --context, --max-lines, and --json', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lsp-ctl-snippet-'));
+    try {
+      const sample = path.join(tmpDir, 'sample.rs');
+      fs.writeFileSync(
+        sample,
+        [
+          '// header comment',
+          'pub struct Engine {',
+          '    count: usize,',
+          '}',
+          'impl Engine {',
+          '    pub fn process(&self) -> usize {',
+          '        let a = 1;',
+          '        let b = 2;',
+          '        let c = 3;',
+          '        self.count + a + b + c',
+          '    }',
+          '}',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const probe = runCtagsOutline(sample);
+      if (probe.unavailable) return;
+
+      // Exact scope.name + --context 1
+      const snip = runCtagsSnippet(sample, 'Engine.process', { context: 1, maxLines: 160 });
+      assert.equal(snip.ok, true);
+      assert.equal(snip.backend, 'ctags');
+      assert.equal(snip.symbol_start_line, 6);
+      assert.equal(snip.symbol_end_line, 11);
+      assert.equal(snip.start_line, 5);
+      assert.equal(snip.end_line, 12);
+      assert.equal(snip.truncated, false);
+      assert.match(snip.code, /^L5: impl Engine \{/m);
+      assert.match(snip.code, /^L6:     pub fn process/m);
+      assert.match(snip.code, /^L12: \}/m);
+
+      // Case-insensitive + --max-lines truncation via CLI --json
+      const cliJsonRes = runCli(['snippet', sample, 'engine.PROCESS', '--max-lines', '3', '--json'], process.env);
+      assert.equal(cliJsonRes.status, 0, cliJsonRes.stderr);
+      const parsed = JSON.parse(cliJsonRes.stdout);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.truncated, true);
+      assert.equal(parsed.symbol_start_line, 6);
+      assert.equal(parsed.symbol_end_line, 8);
+      assert.equal(parsed.lines.length, 3);
+
+      // Text output format
+      const cliTextRes = runCli(['snippet', sample, 'process'], process.env);
+      assert.equal(cliTextRes.status, 0, cliTextRes.stderr);
+      assert.match(cliTextRes.stdout, /^# .*Engine\.process \(L6-11 via ctags/m);
+      assert.match(cliTextRes.stdout, /^L6:\s+pub fn process/m);
+
+      // Missing symbol fails cleanly
+      const missingRes = runCli(['snippet', sample, 'does_not_exist'], process.env);
+      assert.notEqual(missingRes.status, 0);
+      assert.match(missingRes.stderr, /not found/i);
+
+      // Multi-line destructured JS parameters, nested object literals, and classes (real ctags output)
+      const jsSample = path.join(tmpDir, 'complex.mjs');
+      fs.writeFileSync(
+        jsSample,
+        [
+          'export function complexFn(',
+          '  target,',
+          '  {',
+          '    alpha = 1,',
+          '    beta = 2,',
+          '  } = {},',
+          ') {',
+          '  const cfg = {',
+          '    nested: {',
+          '      flag: true,',
+          '    },',
+          '  };',
+          '  return { target, alpha, beta, cfg };',
+          '}',
+          '',
+          'export class DemoClass {',
+          '  constructor(name) {',
+          '    this.name = name;',
+          '    this.meta = { ok: true };',
+          '  }',
+          '  greet() {',
+          '    return `hi ${this.name}`;',
+          '  }',
+          '}',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const fnSnip = runCtagsSnippet(jsSample, 'complexFn');
+      assert.equal(fnSnip.ok, true);
+      assert.equal(fnSnip.symbol_start_line, 1);
+      assert.equal(fnSnip.symbol_end_line, 14);
+      assert.match(fnSnip.code, /^L14: \}/m);
+
+      const clsSnip = runCtagsSnippet(jsSample, 'DemoClass');
+      assert.equal(clsSnip.ok, true);
+      assert.equal(clsSnip.symbol_start_line, 16);
+      assert.equal(clsSnip.symbol_end_line, 24);
+      assert.match(clsSnip.code, /^L24: \}/m);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

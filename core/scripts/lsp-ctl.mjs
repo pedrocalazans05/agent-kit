@@ -3,8 +3,9 @@
  * Polyglot Background-Daemon LSP + Fast Stateless Outline CLI (`lsp-ctl`).
  * Zero third-party dependencies (Node.js stdlib only). Windows-first.
  *
- * Fast stateless command (NO daemon spawned, <50ms via Universal Ctags):
+ * Fast stateless commands (NO daemon spawned, <50ms via Universal Ctags):
  *   lsp-ctl outline <file> [--lsp] [--limit <n>] [--json]
+ *   lsp-ctl snippet <file> <symbol> [--context <n>] [--max-lines <n>] [--json]
  *
  * Semantic LSP commands (backed by a detached per-(workspace,lang) daemon on 127.0.0.1):
  *   lsp-ctl def <file>:<line>[:<col>] [--symbol <name>] [--timeout <secs>] [--idle-mins <n>] [--json]
@@ -29,6 +30,7 @@ const DEFAULT_TIMEOUT_SECS = 25;
 const DEFAULT_REFS_LIMIT = 50;
 const DEFAULT_SYMBOLS_LIMIT = 50;
 const DEFAULT_OUTLINE_LIMIT = 200;
+const DEFAULT_SNIPPET_MAX_LINES = 160;
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_LSP_MESSAGE_BYTES = 64 * 1024 * 1024;
 const DAEMON_INIT_TIMEOUT_MS = 25000;
@@ -648,6 +650,292 @@ export function runCtagsOutline(filePath, { limit = DEFAULT_OUTLINE_LIMIT } = {}
     total_symbols: total,
     truncated: shown.length < total,
     symbols: shown,
+  };
+}
+
+const SNIPPET_KIND_PRIORITY = new Set([
+  'function', 'method', 'class', 'struct', 'enum', 'trait',
+  'interface', 'implementation', 'module', 'namespace', 'typedef', 'type', 'macro',
+]);
+
+export function findMatchingSymbol(symbols, query) {
+  const q = String(query || '').trim();
+  if (!q || !Array.isArray(symbols) || symbols.length === 0) return null;
+  const qLower = q.toLowerCase();
+
+  const pickBest = (matches) => {
+    if (matches.length === 0) return null;
+    const preferred = matches.find((s) => SNIPPET_KIND_PRIORITY.has(String(s.kind || '').toLowerCase()));
+    return preferred || matches[0];
+  };
+
+  const scopedExact = (s) => s.scope && (`${s.scope}.${s.name}` === q || `${s.scope}::${s.name}` === q);
+  const scopedCi = (s) => s.scope && (`${s.scope}.${s.name}`.toLowerCase() === qLower || `${s.scope}::${s.name}`.toLowerCase() === qLower);
+
+  return (
+    pickBest(symbols.filter((s) => s.name === q)) ||
+    pickBest(symbols.filter(scopedExact)) ||
+    pickBest(symbols.filter((s) => String(s.name || '').toLowerCase() === qLower)) ||
+    pickBest(symbols.filter(scopedCi)) ||
+    null
+  );
+}
+
+function scanCodeTokensForBoundaries(line, state) {
+  const tokens = [];
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1];
+
+    if (state.inBlockComment) {
+      if (ch === '*' && next === '/') {
+        state.inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+
+    if (state.inBacktick) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        state.templateExprDepths.push(0);
+        state.inBacktick = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '`') {
+        state.inBacktick = false;
+      }
+      continue;
+    }
+
+    if (inSingle) {
+      if (ch === '\\') i += 1;
+      else if (ch === '\'') inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      break;
+    }
+    if (ch === '/' && next === '*') {
+      state.inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '\'') {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '`') {
+      state.inBacktick = true;
+      continue;
+    }
+
+    if (state.templateExprDepths.length > 0) {
+      const topIdx = state.templateExprDepths.length - 1;
+      if (ch === '{') {
+        state.templateExprDepths[topIdx] += 1;
+        continue;
+      }
+      if (ch === '}') {
+        if (state.templateExprDepths[topIdx] === 0) {
+          state.templateExprDepths.pop();
+          state.inBacktick = true;
+        } else {
+          state.templateExprDepths[topIdx] -= 1;
+        }
+        continue;
+      }
+    }
+
+    tokens.push(ch);
+  }
+
+  return tokens;
+}
+
+function isDescendantOrAnonymousTag(other, sym, fullScope, fullScopeColon) {
+  if (/^anonymousObject/i.test(other.name || '')) return true;
+  const sc = other.scope;
+  if (!sc) return false;
+  if (/^anonymousObject/i.test(sc)) return true;
+  if (sc === sym.name || sc === fullScope || sc === fullScopeColon) return true;
+  return (
+    sc.startsWith(`${sym.name}.`) ||
+    sc.startsWith(`${sym.name}::`) ||
+    sc.startsWith(`${fullScope}.`) ||
+    sc.startsWith(`${fullScope}::`) ||
+    sc.startsWith(`${fullScopeColon}.`) ||
+    sc.startsWith(`${fullScopeColon}::`)
+  );
+}
+
+function indentWidth(line) {
+  let w = 0;
+  for (const ch of line) {
+    if (ch === ' ') w += 1;
+    else if (ch === '\t') w += 4;
+    else break;
+  }
+  return w;
+}
+
+export function estimateSymbolEndLine(lines, symbols, sym) {
+  const startLine = sym.line;
+  if (!startLine || startLine < 1 || startLine > lines.length) return lines.length;
+  if (typeof sym.end === 'number' && sym.end >= startLine) {
+    return Math.min(lines.length, sym.end);
+  }
+
+  const fullScope = sym.scope ? `${sym.scope}.${sym.name}` : sym.name;
+  const fullScopeColon = sym.scope ? `${sym.scope}::${sym.name}` : sym.name;
+  let nextSymLine = null;
+  for (const other of symbols || []) {
+    if (!other || typeof other.line !== 'number' || other.line <= startLine) continue;
+    if (isDescendantOrAnonymousTag(other, sym, fullScope, fullScopeColon)) continue;
+    nextSymLine = other.line - 1;
+    break;
+  }
+
+  // 1. Brace-delimited boundary detection (ignores {} inside parameter lists / brackets)
+  const scanState = { inBlockComment: false, inBacktick: false, templateExprDepths: [] };
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let bodyBraceDepth = 0;
+  let sawBodyBrace = false;
+
+  for (let ln = startLine; ln <= lines.length; ln++) {
+    if (nextSymLine && ln > nextSymLine && !sawBodyBrace && parenDepth === 0 && bracketDepth === 0) {
+      break;
+    }
+    const tokens = scanCodeTokensForBoundaries(lines[ln - 1] || '', scanState);
+    for (const ch of tokens) {
+      if (ch === '(') parenDepth += 1;
+      else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
+      else if (ch === '[') bracketDepth += 1;
+      else if (ch === ']' && bracketDepth > 0) bracketDepth -= 1;
+      else if (ch === '{' && parenDepth === 0 && bracketDepth === 0) {
+        bodyBraceDepth += 1;
+        sawBodyBrace = true;
+      } else if (ch === '}' && parenDepth === 0 && bracketDepth === 0 && bodyBraceDepth > 0) {
+        bodyBraceDepth -= 1;
+      }
+    }
+    if (sawBodyBrace && bodyBraceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+      return ln;
+    }
+    if (!sawBodyBrace && ln > startLine && parenDepth === 0 && bracketDepth === 0) {
+      const trimmed = tokens.join('').trim();
+      if (trimmed && !trimmed.endsWith(',') && !trimmed.endsWith('(') && !trimmed.endsWith('->') && trimmed.endsWith(':')) {
+        break;
+      }
+    }
+  }
+
+  // 2. Indentation / next-symbol boundary detection (Python, YAML, braceless declarations)
+  const indentLimit = Math.min(lines.length, nextSymLine || lines.length);
+  const baseIndent = indentWidth(lines[startLine - 1] || '');
+  let hdrParenDepth = 0;
+  for (const ch of lines[startLine - 1] || '') {
+    if (ch === '(' || ch === '[') hdrParenDepth += 1;
+    else if ((ch === ')' || ch === ']') && hdrParenDepth > 0) hdrParenDepth -= 1;
+  }
+  let lastNonBlank = startLine;
+  for (let ln = startLine + 1; ln <= indentLimit; ln++) {
+    const raw = lines[ln - 1] || '';
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) {
+      continue;
+    }
+    if (hdrParenDepth > 0) {
+      for (const ch of raw) {
+        if (ch === '(' || ch === '[') hdrParenDepth += 1;
+        else if ((ch === ')' || ch === ']') && hdrParenDepth > 0) hdrParenDepth -= 1;
+      }
+      lastNonBlank = ln;
+      continue;
+    }
+    if (indentWidth(raw) <= baseIndent) {
+      return lastNonBlank;
+    }
+    lastNonBlank = ln;
+  }
+
+  while (lastNonBlank > startLine && !(lines[lastNonBlank - 1] || '').trim()) {
+    lastNonBlank -= 1;
+  }
+  return Math.max(startLine, Math.min(indentLimit, lastNonBlank));
+}
+
+export function runCtagsSnippet(filePath, symbolQuery, { context = 0, maxLines = DEFAULT_SNIPPET_MAX_LINES } = {}) {
+  const absFile = path.resolve(filePath);
+  const outline = runCtagsOutline(absFile, { limit: 0 });
+  if (!outline.ok) return outline;
+
+  const sym = findMatchingSymbol(outline.symbols, symbolQuery);
+  if (!sym) {
+    return {
+      ok: false,
+      error: `Symbol "${symbolQuery}" not found in ${absFile}`,
+      file: absFile,
+      available_symbols: outline.symbols.slice(0, 20).map((s) => (s.scope ? `${s.scope}.${s.name}` : s.name)),
+    };
+  }
+
+  const rawText = fs.readFileSync(absFile, 'utf8');
+  const lines = rawText.split(/\r?\n/);
+  if (rawText.endsWith('\n') && lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+
+  const safeMaxLines = Number.isFinite(maxLines) && maxLines > 0 ? Math.floor(maxLines) : DEFAULT_SNIPPET_MAX_LINES;
+  const safeContext = Number.isFinite(context) && context >= 0 ? Math.floor(context) : 0;
+
+  const startLine = Math.max(1, Math.min(lines.length || 1, sym.line || 1));
+  const rawEndLine = estimateSymbolEndLine(lines, outline.symbols, { ...sym, line: startLine });
+  const maxAllowedEnd = Math.min(lines.length, startLine + safeMaxLines - 1);
+  const bodyEndLine = Math.max(startLine, Math.min(rawEndLine, maxAllowedEnd));
+  const truncated = rawEndLine > bodyEndLine;
+
+  const outStart = Math.max(1, startLine - safeContext);
+  const outEnd = Math.min(lines.length, bodyEndLine + safeContext);
+
+  const snippetLines = [];
+  for (let ln = outStart; ln <= outEnd; ln++) {
+    snippetLines.push({ line: ln, text: lines[ln - 1] ?? '' });
+  }
+
+  return {
+    ok: true,
+    backend: 'ctags',
+    file: absFile,
+    duration_ms: outline.duration_ms,
+    symbol: sym,
+    start_line: outStart,
+    end_line: outEnd,
+    symbol_start_line: startLine,
+    symbol_end_line: bodyEndLine,
+    context: safeContext,
+    max_lines: safeMaxLines,
+    truncated,
+    lines: snippetLines,
+    code: snippetLines.map((l) => `L${l.line}: ${l.text}`).join('\n'),
   };
 }
 
@@ -1823,6 +2111,10 @@ Commands:
       Fast stateless symbol outline via Universal Ctags (<50ms, no daemon).
       Pass --lsp to use LSP textDocument/documentSymbol instead.
 
+  snippet <file> <symbol> [--context <n>] [--max-lines <n>] [--json]
+      Fast stateless symbol body extraction via Universal Ctags (<50ms, no daemon).
+      Matches exact name or scope.name (case-insensitive fallback), capped at 160 lines.
+
   def <file>:<line>[:<col>] [--symbol <name>] [--timeout <secs>] [--idle-mins <n>] [--json]
       Jump to definition (textDocument/definition).
 
@@ -1860,6 +2152,8 @@ export function parseCliArgs(argv) {
     workspace: null,
     lang: null,
     limit: null,
+    context: 0,
+    maxLines: DEFAULT_SNIPPET_MAX_LINES,
     timeout: DEFAULT_TIMEOUT_SECS,
     idleMins: DEFAULT_IDLE_MINS,
     waitMs: 2500,
@@ -1879,6 +2173,13 @@ export function parseCliArgs(argv) {
     else if (a === '--workspace' && args[i + 1] !== undefined) flags.workspace = args[++i];
     else if (a === '--lang' && args[i + 1] !== undefined) flags.lang = args[++i];
     else if (a === '--limit' && args[i + 1] !== undefined) flags.limit = Number(args[++i]);
+    else if (a === '--context' && args[i + 1] !== undefined) {
+      const n = Number(args[++i]);
+      if (Number.isFinite(n) && n >= 0) flags.context = Math.floor(n);
+    } else if (a === '--max-lines' && args[i + 1] !== undefined) {
+      const n = Number(args[++i]);
+      if (Number.isFinite(n) && n > 0) flags.maxLines = Math.floor(n);
+    }
     else if (a === '--timeout' && args[i + 1] !== undefined) flags.timeout = Number(args[++i]) || DEFAULT_TIMEOUT_SECS;
     else if (a === '--idle-mins' && args[i + 1] !== undefined) flags.idleMins = Number(args[++i]) || DEFAULT_IDLE_MINS;
     else if (a === '--wait' && args[i + 1] !== undefined) flags.waitMs = Number(args[++i]) || 2500;
@@ -2016,6 +2317,34 @@ async function main() {
       if (shown.length < flat.length) {
         console.log(`... [${flat.length - shown.length} more symbols omitted; pass --limit 0 for all]`);
       }
+    }
+    return;
+  }
+
+  // 1b. snippet (stateless ctags symbol body extraction, zero daemon!)
+  if (command === 'snippet') {
+    const targetFile = positional[0];
+    const symbolQuery = positional[1] || flags.symbol;
+    if (!targetFile || !symbolQuery) {
+      console.error('Usage: lsp-ctl snippet <file> <symbol> [--context <n>] [--max-lines <n>] [--json]');
+      process.exit(1);
+    }
+    const snip = runCtagsSnippet(targetFile, symbolQuery, {
+      context: flags.context,
+      maxLines: flags.maxLines,
+    });
+    if (!snip.ok) {
+      if (flags.json) console.log(JSON.stringify(snip, null, 2));
+      else console.error(`Error: ${snip.error}`);
+      process.exit(1);
+    }
+    if (flags.json) {
+      console.log(JSON.stringify(snip, null, 2));
+    } else {
+      const symLabel = snip.symbol.scope ? `${snip.symbol.scope}.${snip.symbol.name}` : snip.symbol.name;
+      const truncNote = snip.truncated ? `, truncated to ${snip.max_lines} lines` : '';
+      console.log(`# ${snip.file} :: ${symLabel} (L${snip.start_line}-${snip.end_line} via ctags in ${snip.duration_ms}ms${truncNote})`);
+      console.log(snip.code);
     }
     return;
   }

@@ -11,7 +11,7 @@ description: >-
 # Polyglot Outline & Background-Daemon LSP CLI (`lsp-ctl`)
 
 `lsp-ctl.cmd` (`C:\Users\Pedro\agent-kit\core\scripts\lsp-ctl.cmd`) combines two complementary layers:
-1. **Stateless Fast Outline (`ctags`, `< 50ms`, zero daemon):** Maps every function, struct, class, trait, impl, and method with line ranges across 100+ languages.
+1. **Stateless Fast Outline & Snippet (`ctags`, `< 50ms`, zero daemon):** Maps every function, struct, class, trait, impl, and method with line ranges (`outline`) and extracts targeted symbol bodies with numbered lines (`snippet`) across 100+ languages.
 2. **On-Demand Semantic LSP Daemon (background, 20m idle auto-shutdown):** Restricted to `hover` and `def`/`refs` for inferred types, unindexed/dirty code, or strict type disambiguation using native language servers. Delegate all diagnostics to native compilers/typecheckers (`tsc --noEmit`, `cargo check`, `pyright`, `ruff`, `go vet`, `dotnet build`)—never use `diag`.
 
 > **Hard Performance Guardrail (Avoid Bottlenecks):**
@@ -24,6 +24,9 @@ $lsp = "C:\Users\Pedro\agent-kit\core\scripts\lsp-ctl.cmd"
 
 # 1) Instant symbol outline (uses Universal Ctags, <50ms, NO daemon)
 & $lsp outline path/to/large_file.rs --limit 120
+
+# 1b) Instant symbol body snippet (uses Universal Ctags, <50ms, NO daemon)
+& $lsp snippet path/to/large_file.rs MyStruct.my_method --context 2 --max-lines 160
 
 # 2) Jump to definition (column optional; pass --symbol to pinpoint on the line)
 & $lsp def path/to/file.rs:142 --symbol create_pso

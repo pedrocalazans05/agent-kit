@@ -5,9 +5,11 @@
  * when untracked temporary tool artifact files are left behind.
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   GIT_SAFE_PREFIX,
   buildSafeEnv,
@@ -52,39 +54,81 @@ function matchesPatterns(relPath, patterns) {
   return patterns.some((re) => re.test(base));
 }
 
-function findUntrackedTempArtifacts(targetDir) {
+function inspectWorkspaceHygiene(targetDir) {
   const gitRoot = findGitRoot(targetDir);
   if (gitRoot) {
     const { env, pathDirs } = buildSafeEnv();
     const gitExe = resolveGitExecutable(pathDirs);
-    if (!gitExe) return [];
+    if (!gitExe) return { leftovers: [], safeGitRoot: null, hasChanges: false };
 
     // Reject repo-local filter/worktree/UNC traps before invoking git
     const safety = checkRepoGitSafety(gitExe, gitRoot, env);
-    if (!safety.ok) return [];
+    if (!safety.ok) return { leftovers: [], safeGitRoot: null, hasChanges: false };
 
-    const res = spawnSync(gitExe, [...GIT_SAFE_PREFIX, 'ls-files', '-z', '--others', '--exclude-standard'], {
-      cwd: gitRoot,
-      env,
-      encoding: 'utf8',
-      timeout: 2500,
-      maxBuffer: 4 * 1024 * 1024,
-      windowsHide: true,
-      shell: false,
-    });
-    if (res.error || res.status !== 0) return [];
-    return (res.stdout || '')
-      .split('\0')
-      .filter((p) => p && matchesPatterns(p, GIT_TEMP_ARTIFACT_PATTERNS));
+    const res = spawnSync(
+      gitExe,
+      [...GIT_SAFE_PREFIX, 'status', '--porcelain=v1', '--untracked-files=all', '-z', '--ignore-submodules=all'],
+      {
+        cwd: gitRoot,
+        env,
+        encoding: 'utf8',
+        timeout: 2500,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        shell: false,
+      }
+    );
+    if (res.error || res.status !== 0) {
+      return { leftovers: [], safeGitRoot: null, hasChanges: false };
+    }
+
+    const tokens = (res.stdout || '').split('\0');
+    const leftovers = [];
+    let hasChanges = false;
+    let idx = 0;
+    while (idx < tokens.length) {
+      const token = tokens[idx++];
+      if (!token) continue;
+      hasChanges = true;
+      const xy = token.slice(0, 2);
+      const filePath = token.slice(3);
+      if (xy === '??' && filePath && matchesPatterns(filePath, GIT_TEMP_ARTIFACT_PATTERNS)) {
+        leftovers.push(filePath);
+      }
+      if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+        idx += 1;
+      }
+    }
+
+    return { leftovers, safeGitRoot: gitRoot, hasChanges };
   }
 
   try {
-    return fs
+    const leftovers = fs
       .readdirSync(targetDir, { withFileTypes: true })
       .filter((e) => e.isFile() && matchesPatterns(e.name, NONGIT_TEMP_ARTIFACT_PATTERNS))
       .map((e) => e.name);
+    return { leftovers, safeGitRoot: null, hasChanges: false };
   } catch {
-    return [];
+    return { leftovers: [], safeGitRoot: null, hasChanges: false };
+  }
+}
+
+function spawnDetachedReindex(gitRoot) {
+  try {
+    const workerPath = fileURLToPath(new URL('./stop_reindex.mjs', import.meta.url));
+    if (!fs.existsSync(workerPath)) return false;
+    const child = spawn(process.execPath, [workerPath, gitRoot], {
+      cwd: os.tmpdir(),
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      shell: false,
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -121,8 +165,11 @@ function main() {
     return;
   }
 
-  const leftovers = findUntrackedTempArtifacts(targetDir);
+  const { leftovers, safeGitRoot, hasChanges } = inspectWorkspaceHygiene(targetDir);
   if (leftovers.length === 0) {
+    if (safeGitRoot && hasChanges) {
+      spawnDetachedReindex(safeGitRoot);
+    }
     allowStop();
     return;
   }

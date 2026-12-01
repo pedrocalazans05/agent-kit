@@ -6,16 +6,16 @@ import { readAgentBody, renderCombinedRules, yamlDoubleQuoted } from '../lib/ren
 const CLAUDE_AGENT_META = {
   dev: {
     description: 'Specialist subagent for software development, computer science, algorithms, architecture, security auditing, structural refactoring, performance benchmarking, and debugging.',
-    tools: ['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', 'WebSearch'],
+    tools: ['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', 'WebSearch', 'Skill'],
   },
   reviewer: {
     description: 'Dedicated read-only adversarial code reviewer subagent using deterministic SAST/secrets/diff analysis and cross-file caller verification.',
-    tools: ['Read', 'Bash', 'Glob', 'Grep', 'WebSearch'],
+    tools: ['Read', 'Bash', 'Glob', 'Grep', 'WebSearch', 'Skill'],
     disallowedTools: ['Edit', 'Write'],
   },
   design: {
     description: 'Specialist subagent for UI/UX design, design systems, visual hierarchy, accessibility (WCAG), responsive styling, and front-end UI engineering.',
-    tools: ['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', 'WebSearch'],
+    tools: ['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', 'WebSearch', 'Skill'],
   },
 };
 
