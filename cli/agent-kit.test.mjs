@@ -230,3 +230,23 @@ test('syncManagedBlock throws on corrupted single marker and parseCliArgs parses
   const doc = runDoctor(ctx, { bootstrap: false });
   assert.equal(doc.missingRequired.length, 0);
 });
+
+test('ensureDirLink does not clobber source when target parent is already linked to source parent', async () => {
+  const { ensureDirLink } = await import('./lib/fs-safe.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-kit-link-'));
+  try {
+    const srcParent = path.join(tmp, 'src-skills');
+    const srcSkill = path.join(srcParent, 'my-skill');
+    fs.mkdirSync(srcSkill, { recursive: true });
+    fs.writeFileSync(path.join(srcSkill, 'SKILL.md'), 'hello', 'utf8');
+
+    const parentLink = path.join(tmp, 'linked-skills');
+    ensureDirLink(srcParent, parentLink);
+
+    const res = ensureDirLink(srcSkill, path.join(parentLink, 'my-skill'));
+    assert.equal(res.status, 'unchanged');
+    assert.equal(fs.readFileSync(path.join(srcSkill, 'SKILL.md'), 'utf8'), 'hello');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -112,6 +112,16 @@ export function ensureDirLink(sourceDir, targetDir, opts = {}) {
     throw new Error(`Source directory does not exist: ${resolvedSource}`);
   }
 
+  // Guard against self-clobbering when an ancestor of targetDir is already a junction/symlink to sourceDir's parent.
+  const targetParent = path.dirname(targetDir);
+  if (fs.existsSync(targetParent)) {
+    const realSource = fs.realpathSync(resolvedSource);
+    const realViaParent = path.join(fs.realpathSync(targetParent), path.basename(targetDir));
+    if (realViaParent.toLowerCase() === realSource.toLowerCase()) {
+      return { path: targetDir, status: 'unchanged', backupPath: null };
+    }
+  }
+
   const stat = lstatSafe(targetDir);
   if (stat && stat.isSymbolicLink()) {
     try {
