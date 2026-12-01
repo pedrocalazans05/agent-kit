@@ -12,6 +12,7 @@ import {
   DOCTOR_TOOLS,
   detectInstalledHarnesses,
   ensureBinInUserPath,
+  ensureSystemOneInstalled,
   parseCliArgs,
   parseRegQueryPathOutput,
   resolveHarnesses,
@@ -747,4 +748,67 @@ test('runDoctor includes harnessChecks accurately for isolated homeDir and PATH'
       { name: 'claude', ok: false, path: null },
     ],
   );
+});
+
+test('ensureSystemOneInstalled supports --skip-system-one, dry-run, clone+install, and pull+install', (t) => {
+  const parsed = parseCliArgs(['install', '--harness', 'antigravity', '--skip-system-one']);
+  assert.equal(parsed.flags.skipSystemOne, true);
+
+  const home = makeTempHome(t);
+  const ctx = resolveRuntimeContext({ repoRoot: REPO_ROOT, homeDir: home, env: {}, dotEnv: {} });
+  const targetDir = path.join(home, 'system-one');
+
+  // Skip flag
+  const skipped = ensureSystemOneInstalled(ctx, { skipSystemOne: true, installDir: targetDir, platform: 'win32' });
+  assert.equal(skipped.status, 'skipped');
+
+  // Non-Windows skip
+  const nonWin = ensureSystemOneInstalled(ctx, { installDir: targetDir, platform: 'linux' });
+  assert.equal(nonWin.status, 'skipped');
+
+  // Dry-run when directory does not exist yet
+  const dry = ensureSystemOneInstalled(ctx, {
+    dryRun: true,
+    installDir: targetDir,
+    platform: 'win32',
+    runner: () => ({ status: 0 }),
+  });
+  assert.equal(dry.status, 'would-install');
+  assert.equal(dry.actions.length, 2);
+  assert.match(dry.actions[0], /^git clone /);
+  assert.match(dry.actions[1], /install\.ps1$/);
+
+  // Clone + install.ps1
+  const calls = [];
+  const fakeCloneRunner = (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === 'git' && args[0] === 'clone') {
+      fs.mkdirSync(path.join(targetDir, '.git'), { recursive: true });
+      fs.writeFileSync(path.join(targetDir, 'install.ps1'), 'Write-Output "ok"\n', 'utf8');
+    }
+    return { status: 0 };
+  };
+  const installed = ensureSystemOneInstalled(ctx, {
+    installDir: targetDir,
+    platform: 'win32',
+    runner: fakeCloneRunner,
+  });
+  assert.equal(installed.status, 'installed');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][0], 'git');
+  assert.equal(calls[0][1][0], 'clone');
+  assert.equal(calls[1][0], 'powershell.exe');
+
+  // Existing repo: pull + install.ps1
+  calls.length = 0;
+  const updated = ensureSystemOneInstalled(ctx, {
+    installDir: targetDir,
+    platform: 'win32',
+    runner: fakeCloneRunner,
+  });
+  assert.equal(updated.status, 'installed');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][0], 'git');
+  assert.equal(calls[0][1][2], 'pull');
+  assert.equal(calls[1][0], 'powershell.exe');
 });

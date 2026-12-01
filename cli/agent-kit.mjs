@@ -12,6 +12,8 @@ import { formatBackupTimestamp } from './lib/fs-safe.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VALID_HARNESSES = ['antigravity', 'codex', 'claude'];
+const SYSTEM_ONE_DEFAULT_REPO = 'https://github.com/pedrocalazans05/system-one.git';
+const SYSTEM_ONE_DEFAULT_DIR = 'D:\\Development\\system-one';
 
 export const DOCTOR_TOOLS = [
   { name: 'node', required: true, installWin: 'winget install OpenJS.NodeJS.LTS' },
@@ -40,6 +42,7 @@ export function parseCliArgs(argv) {
     dryRun: false,
     noBackup: false,
     skipPull: false,
+    skipSystemOne: false,
     bootstrap: false,
     apply: false,
     path: false,
@@ -53,6 +56,7 @@ export function parseCliArgs(argv) {
     else if (arg === '--dry-run') flags.dryRun = true;
     else if (arg === '--no-backup') flags.noBackup = true;
     else if (arg === '--skip-pull') flags.skipPull = true;
+    else if (arg === '--skip-system-one') flags.skipSystemOne = true;
     else if (arg === '--bootstrap') flags.bootstrap = true;
     else if (arg === '--apply') flags.apply = true;
     else if (arg === '--path') flags.path = true;
@@ -249,6 +253,95 @@ export function ensureBinInUserPath(ctx, { dryRun = false, apply = true, regRunn
   return { status: 'updated', binDir };
 }
 
+function defaultProcessRunner(cmd, args, opts = {}) {
+  return spawnSync(cmd, args, {
+    stdio: 'inherit',
+    windowsHide: true,
+    shell: false,
+    ...opts,
+  });
+}
+
+export function ensureSystemOneInstalled(
+  ctx,
+  {
+    dryRun = false,
+    skipPull = false,
+    skipSystemOne = false,
+    runner = null,
+    platform = process.platform,
+    installDir = null,
+    repoUrl = null,
+  } = {},
+) {
+  const targetDir = installDir || ctx.env?.S1_HOME || SYSTEM_ONE_DEFAULT_DIR;
+  const targetRepo = repoUrl || ctx.env?.SYSTEM_ONE_REPO || SYSTEM_ONE_DEFAULT_REPO;
+
+  if (skipSystemOne) {
+    return { status: 'skipped', reason: 'disabled via --skip-system-one', installDir: targetDir };
+  }
+  if (platform !== 'win32') {
+    return { status: 'skipped', reason: 'non-Windows', installDir: targetDir };
+  }
+  const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT);
+  const isIsolatedHome = path.resolve(ctx.homeDir).toLowerCase() !== path.resolve(os.homedir()).toLowerCase();
+  if (!runner && (isTestEnv || isIsolatedHome)) {
+    return { status: 'skipped', reason: 'test or isolated homeDir', installDir: targetDir };
+  }
+
+  const run = runner || defaultProcessRunner;
+  const dirExists = fs.existsSync(targetDir);
+  const hasGit = dirExists && fs.existsSync(path.join(targetDir, '.git'));
+  const installScript = path.join(targetDir, 'install.ps1');
+
+  if (dryRun) {
+    const actions = [];
+    if (!dirExists) actions.push(`git clone ${targetRepo} ${targetDir}`);
+    else if (hasGit && !skipPull) actions.push(`git -C ${targetDir} pull --ff-only`);
+    actions.push(`powershell.exe -File ${installScript}`);
+    return { status: 'would-install', installDir: targetDir, repoUrl: targetRepo, actions };
+  }
+
+  const warnings = [];
+  if (!dirExists) {
+    fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+    const cloneRes = run('git', ['clone', targetRepo, targetDir]);
+    if (cloneRes.error || cloneRes.status !== 0) {
+      return {
+        status: 'warn',
+        reason: `git clone failed (${cloneRes.error?.message || `exit ${cloneRes.status}`})`,
+        installDir: targetDir,
+      };
+    }
+  } else if (hasGit && !skipPull) {
+    const pullRes = run('git', ['-C', targetDir, 'pull', '--ff-only']);
+    if (pullRes.error || pullRes.status !== 0) {
+      warnings.push(`git pull --ff-only failed (${pullRes.error?.message || `exit ${pullRes.status}`})`);
+    }
+  }
+
+  if (!fs.existsSync(installScript)) {
+    return {
+      status: 'warn',
+      reason: `install.ps1 not found in ${targetDir}`,
+      installDir: targetDir,
+      warnings,
+    };
+  }
+
+  const psRes = run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', installScript]);
+  if (psRes.error || psRes.status !== 0) {
+    return {
+      status: 'warn',
+      reason: `install.ps1 failed (${psRes.error?.message || `exit ${psRes.status}`})`,
+      installDir: targetDir,
+      warnings,
+    };
+  }
+
+  return { status: 'installed', installDir: targetDir, repoUrl: targetRepo, warnings };
+}
+
 export function runDoctor(ctx, flags) {
   const envPath = ctx.env.PATH || process.env.PATH || '';
   const npmBinDir = process.platform === 'win32' && ctx.env.APPDATA ? path.join(ctx.env.APPDATA, 'npm') : '';
@@ -377,12 +470,30 @@ function printPathResult(pathResult, dryRun) {
   }
 }
 
+function printSystemOneResult(s1Result, dryRun) {
+  if (!s1Result || s1Result.status === 'skipped') return;
+  const prefix = dryRun ? '[dry-run] ' : '';
+  if (s1Result.status === 'would-install') {
+    console.log(`\n${prefix}System One (${s1Result.installDir}):`);
+    for (const act of s1Result.actions || []) {
+      console.log(`  WOULD RUN: ${act}`);
+    }
+  } else if (s1Result.status === 'installed') {
+    console.log(`\nSystem One: installed/synced in ${s1Result.installDir}.`);
+    for (const w of s1Result.warnings || []) {
+      console.log(`  WARN: ${w}`);
+    }
+  } else if (s1Result.status === 'warn') {
+    console.log(`\nSystem One: WARN — ${s1Result.reason}`);
+  }
+}
+
 function printHelp() {
   console.log(`agent-kit CLI
 
 Usage:
-  agent-kit install   [--harness antigravity,codex,claude | --all] [--path] [--dry-run] [--no-backup]
-  agent-kit update    [--harness antigravity,codex,claude | --all] [--skip-pull] [--path] [--dry-run] [--no-backup]
+  agent-kit install   [--harness antigravity,codex,claude | --all] [--skip-system-one] [--path] [--dry-run] [--no-backup]
+  agent-kit update    [--harness antigravity,codex,claude | --all] [--skip-pull] [--skip-system-one] [--path] [--dry-run] [--no-backup]
   agent-kit doctor    [--bootstrap] [--path] [--apply] [--dry-run]
 
 Notes:
@@ -390,6 +501,8 @@ Notes:
   ~/.codex, ~/.claude/.claude.json, or CLI binaries in PATH).
   Use --all to force all 3 harnesses (e.g. on a fresh PC), or --harness <list>
   to target specific ones.
+  When installing/updating Antigravity on Windows, system-one is also cloned/updated
+  and installed via install.ps1 unless --skip-system-one is passed.
 `);
 }
 
@@ -407,6 +520,14 @@ export function main(argv = process.argv.slice(2)) {
     printInstallReports(reports, flags.dryRun);
     const pathResult = ensureBinInUserPath(ctx, { dryRun: flags.dryRun, apply: true });
     printPathResult(pathResult, flags.dryRun);
+    if (reports.some((r) => r.harness === 'antigravity')) {
+      const s1Result = ensureSystemOneInstalled(ctx, {
+        dryRun: flags.dryRun,
+        skipPull: flags.skipPull,
+        skipSystemOne: flags.skipSystemOne,
+      });
+      printSystemOneResult(s1Result, flags.dryRun);
+    }
     return 0;
   }
 
@@ -426,6 +547,14 @@ export function main(argv = process.argv.slice(2)) {
     printInstallReports(reports, flags.dryRun);
     const pathResult = ensureBinInUserPath(ctx, { dryRun: flags.dryRun, apply: true });
     printPathResult(pathResult, flags.dryRun);
+    if (reports.some((r) => r.harness === 'antigravity')) {
+      const s1Result = ensureSystemOneInstalled(ctx, {
+        dryRun: flags.dryRun,
+        skipPull: flags.skipPull,
+        skipSystemOne: flags.skipSystemOne,
+      });
+      printSystemOneResult(s1Result, flags.dryRun);
+    }
     return 0;
   }
 
