@@ -6,14 +6,10 @@ import path from 'node:path';
  */
 export function resolvePortableText(text, ctx) {
   const repoFwd = ctx.repoRoot.replace(/\\/g, '/');
-  const memFwd = ctx.memoryDecisionsPath.replace(/\\/g, '/');
   return text
     .replace(/C:\\Users\\Pedro\\agent-kit/g, ctx.repoRoot)
     .replace(/C:\/Users\/Pedro\/agent-kit/g, repoFwd)
-    .replace(/C:\\Users\\Pedro\\.agent-memory\\memory-decisions\.jsonl/g, ctx.memoryDecisionsPath)
-    .replace(/C:\/Users\/Pedro\/\.agent-memory\/memory-decisions\.jsonl/g, memFwd)
-    .replace(/D:\\Development\\opengrep-rules/g, ctx.opengrepRulesDir)
-    .replace(/D:\\Development\\postgresql-19\.0-1-windows-x64-binaries\\pgsql\\bin/g, ctx.postgresBinDir || 'psql');
+    .replace(/D:\\Development\\opengrep-rules/g, ctx.opengrepRulesDir);
 }
 
 export function readAgentBody(ctx, name) {

@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { formatMemoryGcReport, runMemoryGc } from '../core/scripts/memory-gc.mjs';
 import { installAntigravity } from './adapters/antigravity.mjs';
 import { installClaude } from './adapters/claude.mjs';
 import { installCodex } from './adapters/codex.mjs';
@@ -29,12 +28,7 @@ export const DOCTOR_TOOLS = [
   { name: 'ctags', required: false, installWin: 'winget install UniversalCtags.Ctags' },
   { name: 'trivy', required: false, installWin: 'winget install AquaSecurity.Trivy' },
   { name: 'opengrep', required: false, installWin: 'https://github.com/opengrep/opengrep/releases' },
-  { name: 'bd', required: false, installWin: 'https://github.com/steveyegge/beads/releases' },
   { name: 'uv', required: false, installWin: 'winget install astral-sh.uv' },
-  { name: 'hyperfine', required: false, installWin: 'winget install sharkdp.hyperfine' },
-  { name: 'k6', required: false, installWin: 'winget install Grafana.k6' },
-  { name: 'psql', required: false, installWin: 'winget install PostgreSQL.PostgreSQL' },
-  { name: 'codebase-memory-mcp', required: false, installWin: 'https://github.com/DeusData/codebase-memory-mcp/releases' },
 ];
 
 export function parseCliArgs(argv) {
@@ -263,14 +257,7 @@ export function runDoctor(ctx, flags) {
     : envPath;
 
   const checks = DOCTOR_TOOLS.map((tool) => {
-    let found = findExecutableInPath(tool.name, doctorSearchPath);
-    if (!found && tool.name === 'codebase-memory-mcp' && fs.existsSync(ctx.codebaseMemoryBin)) {
-      found = ctx.codebaseMemoryBin;
-    }
-    if (!found && tool.name === 'psql' && ctx.postgresBinDir) {
-      const candidate = path.join(ctx.postgresBinDir, process.platform === 'win32' ? 'psql.exe' : 'psql');
-      if (fs.existsSync(candidate)) found = candidate;
-    }
+    const found = findExecutableInPath(tool.name, doctorSearchPath);
     return { ...tool, ok: Boolean(found), path: found };
   });
 
@@ -397,7 +384,6 @@ Usage:
   agent-kit install   [--harness antigravity,codex,claude | --all] [--path] [--dry-run] [--no-backup]
   agent-kit update    [--harness antigravity,codex,claude | --all] [--skip-pull] [--path] [--dry-run] [--no-backup]
   agent-kit doctor    [--bootstrap] [--path] [--apply] [--dry-run]
-  agent-kit memory-gc [--apply] [--file <path>]
 
 Notes:
   install/update auto-detects installed harnesses by default (via ~/.gemini,
@@ -448,15 +434,6 @@ export function main(argv = process.argv.slice(2)) {
     printDoctorReport(doc, flags);
     printPathResult(doc.pathResult, flags.dryRun);
     return doc.missingRequired.length > 0 ? 1 : 0;
-  }
-
-  if (command === 'memory-gc') {
-    const rep = runMemoryGc({
-      filePath: flags.file || ctx.memoryDecisionsPath,
-      apply: Boolean(flags.apply && !flags.dryRun),
-    });
-    console.log(formatMemoryGcReport(rep));
-    return 0;
   }
 
   throw new Error(`Unknown command: ${command}`);

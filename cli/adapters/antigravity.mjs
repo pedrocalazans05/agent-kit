@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   ensureDirLink,
   isPathInsideOrEqual,
+  lstatSafe,
   readLinkTargetResolved,
   removeOwnedLink,
   removePathIfExists,
@@ -11,28 +12,28 @@ import {
 } from '../lib/fs-safe.mjs';
 import { readAgentBody, resolvePortableText, yamlDoubleQuoted } from '../lib/render.mjs';
 
-const DEV_SKILLS = ['ast-grep', 'beads', 'lsp-cli', 'opengrep', 'perf-bench', 'postgres-cli', 'trivy'];
-const REVIEWER_SKILLS = ['pr-review'];
+const OBSOLETE_RULES = ['dev-issues.md', 'dev-reviewer.md', 'dev-tooling.md', 'memory-routing.md'];
+const LEGACY_SKILLS = ['beads', 'perf-bench', 'postgres-cli', 'figma', 'toolcraft', 'ui-audit'];
 
 const PLUGIN_MANIFESTS = {
   dev: {
     name: 'dev',
     displayName: 'Dev Engineer',
-    version: '1.4.0',
+    version: '2.0.0',
     description:
-      'Subagente poliglota de engenharia de software e ciência da computação com Context7 MCP exclusivo, hooks de contexto/higiene (SessionStart + Stop) e CLIs/skills locais (Trivy, Opengrep, ast-grep, hyperfine, k6, PostgreSQL, uv, rg e jq).',
+      'Polyglot software engineering subagent with Context7 MCP and local static/navigation skills (Trivy, Opengrep, ast-grep, ctags lsp-cli).',
     suggestedPrompts: [
       'Planeje e implemente esta funcionalidade respeitando a arquitetura existente, os requisitos e os padrões do repositório.',
       'Investigue este problema, formule hipóteses, encontre a causa raiz e proponha uma correção segura e verificável.',
-      'Revise este código considerando corretude, segurança, desempenho, concorrência, manutenibilidade e convenções do projeto.',
+      'Revise este código considerando corretude, segurança, concorrência, manutenibilidade e convenções do projeto.',
     ],
   },
   reviewer: {
     name: 'reviewer',
     displayName: 'Code Reviewer',
-    version: '1.0.0',
+    version: '2.0.0',
     description:
-      'Subagente adversarial somente-leitura para revisão de código e PRs com harness determinístico (Opengrep SAST, Trivy, ast-grep, rg, Git/gh) e Context7 MCP exclusivo.',
+      'Read-only adversarial code & PR auditor using collect_review_context.mjs (Opengrep SAST, Trivy, ctags, compiler checks) and Context7 MCP.',
     suggestedPrompts: [
       'Peça ao subagente reviewer para auditar minhas alterações locais (working tree) focando em bugs reais, segurança e regressões.',
       'Peça ao subagente reviewer para revisar o diff desta branch contra main com análise cross-file de callers e filtro de falsos positivos.',
@@ -41,55 +42,38 @@ const PLUGIN_MANIFESTS = {
   },
 };
 
-const ANTIGRAVITY_DEV_SUBAGENT_SECTION = `- **\`invoke_subagent\` / \`manage_subagents\` (Tiered Risk-Based Review Gate):**
-  - **Tier 1 — Trivial (\`<= 20\` changed lines, single local fix/config/docs, no new contracts or security surface):** Verify directly with targeted checks; no \`reviewer\` subagent needed.
-  - **Tier 2 — Low Risk (\`<= 3\` modified files, all relevant tests/typechecks pass, and zero critical \`risk_signals\` from \`collect_review_context.mjs\` — i.e., no auth/security, secrets, SQL/migrations, lockfiles/manifests, IaC/Docker, concurrency/crypto, or public API breaking changes):** Self-verify using \`node C:\\Users\\Pedro\\agent-kit\\core\\skills\\pr-review\\scripts\\collect_review_context.mjs --repo . --mode working\` + native checks/tests and report \`Review Tier: Low Risk (self-verified)\` with observed evidence; no \`reviewer\` subagent needed.
-  - **Tier 3 — High Risk (Main-Orchestrated \`reviewer\` mandatory):** Any change with \`> 3\` files, \`> 150\` lines in core logic, any critical \`risk_signal\`, public contract/schema change, or explicit user audit request. **\`dev\` never spawns \`reviewer\` directly** (do NOT invoke \`reviewer\` nested inside \`dev\`'s accumulated context). Instead, \`dev\` runs tests/checks and returns a compact factual **Handoff Packet** (repo path, scope/SHA range, Bead ID if tracked via \`bd\`, touched symbols, acceptance criteria, and observed checks) to the **Main Agent**.
-  - **Main-Agent Single-Owner Review Loop (Tier 3):** The **Main Agent** (clean context) invokes \`reviewer\` (\`TypeName: "reviewer"\`) over the **complete final task scope** (\`working\`, \`branch\`, or \`range <base>..<head>\`) with the neutral Handoff Packet. If \`reviewer\` returns \`REQUEST CHANGES\` or \`BLOCK\`, the **Main Agent** wakes \`dev\` via \`send_message\` to fix confirmed defects, and after fixes \`dev\` returns an updated Handoff Packet so the Main Agent reuses the same \`reviewer\` via \`send_message\`.
-  - Use \`invoke_subagent\` only for \`research\` / \`browser\` when genuinely needed (skip subagents for small/direct tasks, and **never** spawn \`reviewer\` from \`dev\`).`;
+const BACKUP_ENTRY_RE = /\.bak\.\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z(?:\.\d+)?$/;
 
-function adaptDevBodyForAntigravity(body, ctx) {
-  return body
-    .replace(
-      /^- \*\*Handoff for isolated review:\*\*[^\r\n]*(?:\r?\n[ \t]+[^\r\n]+)*/m,
-      resolvePortableText(ANTIGRAVITY_DEV_SUBAGENT_SECTION, ctx),
-    )
-    .replace(
-      /^- \*\*Handoff Packet:\*\*.*$/m,
-      '- **Handoff Packet:** For Tier 1–2, report `Review Tier: Trivial` or `Review Tier: Low Risk (self-verified)` with `collect_review_context.mjs` signals and observed checks. For Tier 3 (High Risk), `dev` never spawns `reviewer` directly—return a compact factual **Handoff Packet** (`Repo`, `Scope / SHA range`, `Bead ID`, `Touched symbols`, `Acceptance criteria`, `Observed checks`) to the Main Agent so it invokes `reviewer` from clean context.',
-    );
-}
-
-function cleanupOwnedSkillsLinks(skillsSrcDir, agentsSkillsDir, opts = {}) {
+function cleanupOwnedSkillDir(dirPath, skillsSrcDir, opts = {}) {
   const { dryRun = false } = opts;
   const removed = [];
-  let rootStat;
-  try {
-    rootStat = fs.lstatSync(agentsSkillsDir);
-  } catch {
-    return removed;
-  }
+  const rootStat = lstatSafe(dirPath);
+  if (!rootStat) return removed;
 
   if (rootStat.isSymbolicLink()) {
     try {
-      const target = readLinkTargetResolved(agentsSkillsDir);
+      const target = readLinkTargetResolved(dirPath);
       if (isPathInsideOrEqual(skillsSrcDir, target)) {
-        if (!dryRun) fs.unlinkSync(agentsSkillsDir);
-        removed.push({ path: agentsSkillsDir, status: 'removed', backupPath: null });
+        if (!dryRun) fs.unlinkSync(dirPath);
+        removed.push({ path: dirPath, status: 'removed', backupPath: null });
       }
-    } catch {
-      // Ignore unreadable links
-    }
+    } catch { /* ignore */ }
     return removed;
   }
-
   if (!rootStat.isDirectory()) return removed;
 
-  for (const entry of fs.readdirSync(agentsSkillsDir, { withFileTypes: true })) {
-    const res = removeOwnedLink(path.join(agentsSkillsDir, entry.name), skillsSrcDir, opts);
+  let remaining = 0;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const entryPath = path.join(dirPath, entry.name);
+    const res = removeOwnedLink(entryPath, skillsSrcDir, opts) ||
+      (BACKUP_ENTRY_RE.test(entry.name) ? removePathIfExists(entryPath, opts) : null);
     if (res) removed.push(res);
+    else remaining++;
   }
-
+  if (remaining === 0) {
+    if (!dryRun) fs.rmdirSync(dirPath);
+    removed.push({ path: dirPath, status: 'removed', backupPath: null });
+  }
   return removed;
 }
 
@@ -105,18 +89,6 @@ function renderMcpFrontmatterBlock(ctx) {
       `      Authorization: ${yamlDoubleQuoted(`Bearer ${ctx.context7ApiKey}`)}`,
     );
   }
-  lines.push(
-    '  - name: codebase-memory-mcp',
-    `    command: ${yamlDoubleQuoted(ctx.codebaseMemoryBin)}`,
-    '    args: ["--tool-profile=analysis"]',
-    '    enabledTools: [trace_path, search_graph, get_code_snippet, detect_changes, get_architecture]',
-    '  - name: memory-decisions',
-    `    command: ${yamlDoubleQuoted(ctx.npxCmd)}`,
-    '    args: ["-y", "@modelcontextprotocol/server-memory"]',
-    '    env:',
-    `      MEMORY_FILE_PATH: ${yamlDoubleQuoted(ctx.memoryDecisionsPath)}`,
-    '    enabledTools: [search_nodes, open_nodes]',
-  );
   return lines.join('\n');
 }
 
@@ -127,16 +99,12 @@ function renderAntigravityAgentMd(ctx, name) {
     const frontmatter = [
       '---',
       'name: dev',
-      'description: "Specialist subagent for software development, computer science, algorithms, architecture, security auditing (Trivy + Opengrep), structural refactoring (ast-grep), performance benchmarking (hyperfine + k6), PostgreSQL analysis (psql), and debugging, with an exclusive Context7 MCP for up-to-date code and documentation lookup."',
+      'description: "Polyglot software engineering subagent with Context7 MCP and local static/navigation skills (Trivy, Opengrep, ast-grep, ctags)."',
       'mainAgent: false',
       'subagent: true',
       'inheritCustomizations: true',
       'inheritMcp: false',
       'excludeDefaultComponents: false',
-      'skills:',
-      '  - ./skills',
-      'hooks:',
-      '  - ./hooks.json',
       'tools:',
       '  - read_file',
       '  - edit_file',
@@ -149,7 +117,7 @@ function renderAntigravityAgentMd(ctx, name) {
       mcpBlock,
       '---',
     ].join('\n');
-    const body = adaptDevBodyForAntigravity(readAgentBody(ctx, 'dev'), ctx);
+    const body = readAgentBody(ctx, 'dev');
     return `${frontmatter}\n\n${body.trimEnd()}\n`;
   }
 
@@ -157,14 +125,12 @@ function renderAntigravityAgentMd(ctx, name) {
     const frontmatter = [
       '---',
       'name: reviewer',
-      'description: "Dedicated read-only adversarial code reviewer subagent using a deterministic multi-stage harness (Opengrep SAST, Trivy secrets/SCA/IaC, ast-grep/rg cross-file caller analysis, Git/gh diff inspection, and exclusive Context7 MCP) with a strict false-positive verification gate."',
+      'description: "Read-only adversarial code & PR auditor using deterministic SAST/secrets/diff analysis and Context7 MCP."',
       'mainAgent: false',
       'subagent: true',
       'inheritCustomizations: true',
       'inheritMcp: false',
       'excludeDefaultComponents: false',
-      'skills:',
-      '  - ./skills',
       'tools:',
       '  - read_file',
       '  - run_command',
@@ -187,54 +153,84 @@ export function installAntigravity(ctx, opts = {}) {
   const warnings = [];
 
   if (!ctx.context7ApiKey) {
-    warnings.push('CONTEXT7_API_KEY is not set in .env; Context7 Authorization header omitted in Antigravity agents.');
+    warnings.push('CONTEXT7_API_KEY is not set in .env; Context7 Authorization header omitted in Antigravity config.');
   }
 
-  // 1. Merge ~/.gemini/config/mcp_config.json
+  // 1. Merge ~/.gemini/config/mcp_config.json (enable context7, strip codebase-memory-mcp & memory-decisions)
+  const context7Server = {
+    serverUrl: 'https://mcp.context7.com/mcp',
+    ...(ctx.context7ApiKey ? { headers: { Authorization: `Bearer ${ctx.context7ApiKey}` } } : {}),
+  };
   results.push(
     writeJsonMerged(
       path.join(geminiConfigDir, 'mcp_config.json'),
-      (existing) => ({
-        ...existing,
-        mcpServers: {
-          ...(existing.mcpServers || {}),
-          'codebase-memory-mcp': {
-            command: ctx.codebaseMemoryBin,
-            args: ['--tool-profile=analysis'],
-            enabledTools: ['get_architecture', 'search_graph'],
-          },
-          'memory-decisions': {
-            command: ctx.npxCmd,
-            args: ['-y', '@modelcontextprotocol/server-memory'],
-            env: {
-              MEMORY_FILE_PATH: ctx.memoryDecisionsPath,
-            },
-          },
-        },
-      }),
+      (existing) => {
+        const nextServers = { ...(existing.mcpServers || {}) };
+        delete nextServers['codebase-memory-mcp'];
+        delete nextServers['memory-decisions'];
+        nextServers.context7 = context7Server;
+        return { ...existing, mcpServers: nextServers };
+      },
       opts,
     ),
   );
 
-  // 2. Sync core/rules/*.md -> ~/.gemini/config/rules/*.md
+  // 2. Wire global SessionStart hook in ~/.gemini/config/hooks.json for Main Agent + subagents
+  const sessionStartCmd = `node "${path.join(ctx.repoRoot, 'core', 'hooks', 'session_start.mjs').replace(/\\/g, '/')}"`;
+  results.push(
+    writeJsonMerged(
+      path.join(geminiConfigDir, 'hooks.json'),
+      (existing) => {
+        const next = { ...existing };
+        delete next['dev-session-snapshot'];
+        delete next['dev-stop-hygiene'];
+        next['agent-kit-session-snapshot'] = {
+          SessionStart: [{ type: 'command', command: sessionStartCmd, timeout: 8 }],
+        };
+        return next;
+      },
+      opts,
+    ),
+  );
+
+  // 3. Sync core/rules/*.md -> ~/.gemini/config/rules/*.md and remove obsolete rules
   const rulesSrcDir = path.join(ctx.repoRoot, 'core', 'rules');
   const rulesTargetDir = path.join(geminiConfigDir, 'rules');
+  for (const obsolete of OBSOLETE_RULES) {
+    const removed = removePathIfExists(path.join(rulesTargetDir, obsolete), opts);
+    if (removed) results.push(removed);
+  }
   for (const file of fs.readdirSync(rulesSrcDir).filter((f) => f.endsWith('.md')).sort()) {
     const raw = fs.readFileSync(path.join(rulesSrcDir, file), 'utf8');
     const resolved = resolvePortableText(raw, ctx);
     results.push(writeTextIfChanged(path.join(rulesTargetDir, file), resolved, opts));
   }
 
-  // 3. Remove any agent-kit-owned skill links from ~/.agents/skills (skills are scoped per-plugin)
+  // 4. Expose core/skills/* globally in ~/.agents/skills/* (remove direct skills root junction or legacy links)
   const skillsSrcDir = path.join(ctx.repoRoot, 'core', 'skills');
+  const rootSkillStat = lstatSafe(agentsSkillsDir);
+  if (rootSkillStat?.isSymbolicLink()) {
+    try {
+      if (isPathInsideOrEqual(skillsSrcDir, readLinkTargetResolved(agentsSkillsDir))) {
+        if (!opts.dryRun) fs.unlinkSync(agentsSkillsDir);
+        results.push({ path: agentsSkillsDir, status: 'removed', backupPath: null });
+      }
+    } catch { /* ignore */ }
+  }
+  for (const legacy of LEGACY_SKILLS) {
+    const removed = removeOwnedLink(path.join(agentsSkillsDir, legacy), skillsSrcDir, opts);
+    if (removed) results.push(removed);
+  }
   const skillNames = fs
     .readdirSync(skillsSrcDir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => d.name)
     .sort();
-  results.push(...cleanupOwnedSkillsLinks(skillsSrcDir, agentsSkillsDir, opts));
+  for (const skill of skillNames) {
+    results.push(ensureDirLink(path.join(skillsSrcDir, skill), path.join(agentsSkillsDir, skill), opts));
+  }
 
-  // 4. Clean up legacy `design` plugin and plugin_data if present
+  // 5. Clean up legacy `design` plugin and zombie per-plugin hooks/scripts/skills links
   for (const legacyPath of [
     path.join(geminiConfigDir, 'plugins', 'design'),
     path.join(ctx.homeDir, '.gemini', 'antigravity', 'plugin_data', 'design'),
@@ -243,52 +239,20 @@ export function installAntigravity(ctx, opts = {}) {
     if (removed) results.push(removed);
   }
 
-  // 5. Link plugin hooks/scripts/skills & render plugins/{dev,reviewer}/agents/*.md + hooks.json
-  const availableSkills = new Set(skillNames);
   const devAgentsDir = path.join(geminiConfigDir, 'plugins', 'dev', 'agents');
-  results.push(ensureDirLink(path.join(ctx.repoRoot, 'core', 'hooks'), path.join(devAgentsDir, 'hooks'), opts));
-  results.push(ensureDirLink(path.join(ctx.repoRoot, 'core', 'scripts'), path.join(devAgentsDir, 'scripts'), opts));
-  for (const skill of DEV_SKILLS) {
-    if (availableSkills.has(skill)) {
-      results.push(ensureDirLink(path.join(skillsSrcDir, skill), path.join(devAgentsDir, 'skills', skill), opts));
-    }
+  for (const p of [
+    path.join(devAgentsDir, 'hooks'),
+    path.join(devAgentsDir, 'scripts'),
+    path.join(devAgentsDir, 'hooks.json'),
+  ]) {
+    const removed = removePathIfExists(p, opts);
+    if (removed) results.push(removed);
   }
-
-  const hooksJson = {
-    'dev-session-snapshot': {
-      SessionStart: [
-        {
-          type: 'command',
-          command: 'node ./hooks/session_start.mjs',
-          timeout: 8,
-        },
-      ],
-    },
-    'dev-stop-hygiene': {
-      Stop: [
-        {
-          type: 'command',
-          command: 'node ./hooks/stop_hygiene.mjs',
-          timeout: 8,
-        },
-      ],
-    },
-  };
-  results.push(
-    writeTextIfChanged(
-      path.join(devAgentsDir, 'hooks.json'),
-      JSON.stringify(hooksJson, null, 2) + '\n',
-      opts,
-    ),
-  );
-
+  results.push(...cleanupOwnedSkillDir(path.join(devAgentsDir, 'skills'), skillsSrcDir, opts));
   const reviewerAgentsDir = path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents');
-  for (const skill of REVIEWER_SKILLS) {
-    if (availableSkills.has(skill)) {
-      results.push(ensureDirLink(path.join(skillsSrcDir, skill), path.join(reviewerAgentsDir, 'skills', skill), opts));
-    }
-  }
+  results.push(...cleanupOwnedSkillDir(path.join(reviewerAgentsDir, 'skills'), skillsSrcDir, opts));
 
+  // 6. Render plugins/{dev,reviewer}/plugin.json and agents/*.md
   for (const agentName of ['dev', 'reviewer']) {
     const pluginDir = path.join(geminiConfigDir, 'plugins', agentName);
     const manifest = PLUGIN_MANIFESTS[agentName];

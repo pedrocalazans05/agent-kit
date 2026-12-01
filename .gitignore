@@ -15,8 +15,7 @@ tmp/
 node_modules/
 coverage/
 
-# Local issue tracker & OS files
-.beads/
+# OS files
 .DS_Store
 Thumbs.db
 desktop.ini

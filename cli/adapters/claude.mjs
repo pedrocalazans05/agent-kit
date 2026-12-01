@@ -10,15 +10,15 @@ import {
 } from '../lib/fs-safe.mjs';
 import { readAgentBody, renderCombinedRules, yamlDoubleQuoted } from '../lib/render.mjs';
 
-const LEGACY_DESIGN_SKILLS = ['figma', 'toolcraft', 'ui-audit'];
+const LEGACY_SKILLS = ['beads', 'perf-bench', 'postgres-cli', 'figma', 'toolcraft', 'ui-audit'];
 
 const CLAUDE_AGENT_META = {
   dev: {
-    description: 'Specialist subagent for software development, computer science, algorithms, architecture, security auditing, structural refactoring, performance benchmarking, and debugging.',
+    description: 'Polyglot software engineering subagent with Context7 MCP and local static/navigation skills.',
     tools: ['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', 'WebSearch', 'Skill'],
   },
   reviewer: {
-    description: 'Dedicated read-only adversarial code reviewer subagent using deterministic SAST/secrets/diff analysis and cross-file caller verification.',
+    description: 'Read-only adversarial code & PR auditor using deterministic SAST/secrets/diff analysis and Context7 MCP.',
     tools: ['Read', 'Bash', 'Glob', 'Grep', 'WebSearch', 'Skill'],
     disallowedTools: ['Edit', 'Write'],
   },
@@ -53,35 +53,31 @@ export function installClaude(ctx, opts = {}) {
     warnings.push('CONTEXT7_API_KEY is not set in .env; Context7 Authorization header omitted in ~/.claude.json.');
   }
 
-  // 1. Preserve ~/.claude/settings.json `env` block and user keys while merging hooks
+  // 1. Preserve ~/.claude/settings.json `env` block and user keys while wiring SessionStart (and removing Stop hook)
   const sessionStartCmd = `node "${path.join(ctx.repoRoot, 'core', 'hooks', 'session_start.mjs').replace(/\\/g, '/')}"`;
-  const stopHygieneCmd = `node "${path.join(ctx.repoRoot, 'core', 'hooks', 'stop_hygiene.mjs').replace(/\\/g, '/')}"`;
   results.push(
     writeJsonMerged(
       path.join(claudeDir, 'settings.json'),
-      (existing) => ({
-        ...existing,
-        hooks: {
-          ...(existing.hooks || {}),
-          SessionStart: [
-            {
-              hooks: [{ type: 'command', command: sessionStartCmd, timeout: 8 }],
-            },
-          ],
-          Stop: [
-            {
-              hooks: [{ type: 'command', command: stopHygieneCmd, timeout: 8 }],
-            },
-          ],
-        },
-      }),
+      (existing) => {
+        const nextHooks = { ...(existing.hooks || {}) };
+        delete nextHooks.Stop;
+        nextHooks.SessionStart = [
+          {
+            hooks: [{ type: 'command', command: sessionStartCmd, timeout: 8 }],
+          },
+        ];
+        return {
+          ...existing,
+          hooks: nextHooks,
+        };
+      },
       opts,
     ),
   );
 
-  // 2. Link core/skills/* -> ~/.claude/skills/* and clean up legacy design-only skill links
+  // 2. Link core/skills/* -> ~/.claude/skills/* and clean up legacy skill links
   const skillsSrcDir = path.join(ctx.repoRoot, 'core', 'skills');
-  for (const legacySkill of LEGACY_DESIGN_SKILLS) {
+  for (const legacySkill of LEGACY_SKILLS) {
     const removed = removeOwnedLink(path.join(claudeDir, 'skills', legacySkill), skillsSrcDir, opts);
     if (removed) results.push(removed);
   }
@@ -107,7 +103,7 @@ export function installClaude(ctx, opts = {}) {
   const existingClaudeMd = fs.existsSync(claudeMdPath) ? fs.readFileSync(claudeMdPath, 'utf8') : '';
   results.push(writeTextIfChanged(claudeMdPath, syncManagedBlock(existingClaudeMd, renderCombinedRules(ctx)), opts));
 
-  // 5. Merge mcpServers into ~/.claude.json
+  // 5. Merge mcpServers into ~/.claude.json (keep context7, remove codebase-memory-mcp & memory-decisions)
   const context7Config = {
     type: 'http',
     url: 'https://mcp.context7.com/mcp',
@@ -121,25 +117,16 @@ export function installClaude(ctx, opts = {}) {
   results.push(
     writeJsonMerged(
       claudeJsonPath,
-      (existing) => ({
-        ...existing,
-        mcpServers: {
-          ...(existing.mcpServers || {}),
-          'codebase-memory-mcp': {
-            command: ctx.codebaseMemoryBin,
-            args: ['--tool-profile=analysis'],
-            enabledTools: ['get_architecture', 'search_graph'],
-          },
-          'memory-decisions': {
-            command: ctx.npxCmd,
-            args: ['-y', '@modelcontextprotocol/server-memory'],
-            env: {
-              MEMORY_FILE_PATH: ctx.memoryDecisionsPath,
-            },
-          },
-          context7: context7Config,
-        },
-      }),
+      (existing) => {
+        const nextServers = { ...(existing.mcpServers || {}) };
+        delete nextServers['codebase-memory-mcp'];
+        delete nextServers['memory-decisions'];
+        nextServers.context7 = context7Config;
+        return {
+          ...existing,
+          mcpServers: nextServers,
+        };
+      },
       opts,
     ),
   );
