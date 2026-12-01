@@ -1,0 +1,15 @@
+---
+trigger: always_on
+---
+
+# Roteamento de Memória (`codebase-memory-mcp` vs `memory-decisions`)
+
+Separe estritamente o uso dos dois servidores MCP de memória:
+
+1. **`codebase-memory-mcp` = Código (somente leitura em todos os agentes):**
+   - Use para estrutura de código, símbolos, grafos de chamadas (`search_graph`, `trace_path`, `get_code_snippet`, `detect_changes`, `get_architecture`).
+   - **Nunca** armazene regras de negócio ou preferências aqui.
+
+2. **`memory-decisions` (`@modelcontextprotocol/server-memory`) = Regras de negócio, decisões de arquitetura e preferências do projeto:**
+   - **Agente principal (Leitura + Escrita):** Consulte antes de planejar e **registre** aqui regras de negócio, decisões de arquitetura (*por que* algo foi feito) e preferências explícitas do usuário/projeto (`create_entities`, `create_relations`, `add_observations`).
+   - **Subagentes (`dev` e `reviewer` — Somente Leitura):** Têm acesso restrito a `read_graph`, `search_nodes` e `open_nodes` para consultar contexto e decisões sem mutar a memória compartilhada.

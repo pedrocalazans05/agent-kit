@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "memoryDecisions": {
+    "defaultRelativePath": ".agent-memory/memory-decisions.jsonl",
+    "subagentEnabledTools": ["read_graph", "search_nodes", "open_nodes"]
+  },
+  "servers": {
+    "codebase-memory-mcp": {
+      "transport": "stdio",
+      "args": ["--tool-profile=analysis"],
+      "roles": ["main", "dev", "reviewer", "design"],
+      "codexDefaultEnabled": false
+    },
+    "memory-decisions": {
+      "transport": "stdio",
+      "package": "@modelcontextprotocol/server-memory",
+      "roles": ["main", "dev", "reviewer", "design"],
+      "mainAccess": "read-write",
+      "subagentAccess": "read-only",
+      "codexDefaultEnabled": false
+    },
+    "context7": {
+      "transport": "http",
+      "url": "https://mcp.context7.com/mcp",
+      "envVar": "CONTEXT7_API_KEY",
+      "roles": ["dev", "reviewer", "design"],
+      "codexDefaultEnabled": false
+    },
+    "shadcn": {
+      "transport": "stdio",
+      "package": "shadcn@latest",
+      "args": ["mcp"],
+      "roles": ["design"],
+      "codexDefaultEnabled": false
+    }
+  }
+}

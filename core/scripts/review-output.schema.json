@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "revision", "checks", "findings"],
+  "properties": {
+    "verdict": {"type": "string", "enum": ["APPROVE", "APPROVE WITH MINOR NOTES", "REQUEST CHANGES", "BLOCK"]},
+    "revision": {"type": "string"},
+    "checks": {"type": "array", "items": {"type": "string"}},
+    "findings": {"type": "array", "items": {"type": "string"}}
+  }
+}

@@ -1,0 +1,22 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Backups & scratch artifacts
+*.bak
+*.bak.*
+*.pre-*.bak
+.tmp/
+tmp/
+*.log
+
+# Node & test artifacts
+node_modules/
+coverage/
+
+# Local issue tracker & OS files
+.beads/
+.DS_Store
+Thumbs.db
+desktop.ini
