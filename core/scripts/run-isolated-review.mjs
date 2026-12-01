@@ -41,7 +41,7 @@ function codexExecutable() {
   throw new Error('Executável do Codex Desktop ausente no PATH.');
 }
 
-function validateServers(exe, flags, cwd, memoryRuntime) {
+function validateServers(exe, flags, cwd) {
   const inspect = args => {
     const p = spawnSync(exe, [...flags,'mcp',...args,'--json'], {
       cwd, encoding:'utf8', shell:false, windowsHide:true, timeout:15000, maxBuffer:2*1024*1024
@@ -49,11 +49,7 @@ function validateServers(exe, flags, cwd, memoryRuntime) {
     check(p.status === 0, 'Não foi possível validar o perfil reviewer no Windows.');
     return JSON.parse(p.stdout);
   };
-  const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
-  const equalPath = (a,b) => typeof a === 'string' && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
   const servers = inspect(['list']).filter(s => s.enabled);
-  check(servers.some(s => s.name === 'memory-decisions'), 'Perfil reviewer sem a memória de consulta esperada.');
-  check(servers.some(s => s.name === 'codebase-memory-mcp'), 'Perfil reviewer sem a análise de código esperada.');
   for (const s of servers) {
     const t = s.transport;
     let allowed = false;
@@ -61,16 +57,6 @@ function validateServers(exe, flags, cwd, memoryRuntime) {
       allowed = t.type === 'streamable_http' && t.url === 'https://mcp.context7.com/mcp' &&
         t.bearer_token_env_var === 'CONTEXT7_API_KEY' && !t.http_headers_helper &&
         !Object.keys(t.http_headers || {}).length && !Object.keys(t.env_http_headers || {}).length;
-    } else if (s.name === 'codebase-memory-mcp') {
-      const binary = path.join(os.homedir(),'AppData/Local/Programs/codebase-memory-mcp/codebase-memory-mcp.exe');
-      allowed = t.type === 'stdio' && equalPath(t.command,binary) && same(t.args,['--tool-profile=analysis']) &&
-        !Object.keys(t.env || {}).length && !t.env_vars?.length && !t.cwd;
-    } else if (s.name === 'memory-decisions') {
-      const details = inspect(['get',s.name]);
-      allowed = t.type === 'stdio' && equalPath(t.command,path.join(process.env.ProgramFiles,'nodejs/npx.cmd')) &&
-        same(t.args,['-y','@modelcontextprotocol/server-memory']) && !t.env_vars?.length && equalPath(t.cwd,memoryRuntime) &&
-        same(Object.keys(t.env || {}),['MEMORY_FILE_PATH']) && equalPath(t.env.MEMORY_FILE_PATH,path.join(os.homedir(),'.agent-memory/memory-decisions.jsonl')) &&
-        same([...(details.enabled_tools || [])].sort(),['open_nodes','search_nodes']);
     }
     check(allowed, 'MCP ativo fora da configuração de consulta permitida; revisão bloqueada.');
   }
@@ -158,9 +144,8 @@ async function main() {
   check(rel && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep), 'Handoff fora da raiz.');
   const packet = loadJson(handoff, 65536);
   check(packet && plain(packet.scope, 4096) && plain(packet.revision, 512) &&
-    strings(packet.acceptance, 32, 1536) && packet.acceptance.length &&
-    (packet.bead === undefined || plain(packet.bead, 128)), 'Handoff inválido.');
-  const facts = {scope:packet.scope, revision:packet.revision, acceptance:packet.acceptance, bead:packet.bead ?? null};
+    strings(packet.acceptance, 32, 1536) && packet.acceptance.length, 'Handoff inválido.');
+  const facts = {scope:packet.scope, revision:packet.revision, acceptance:packet.acceptance};
   const state = path.join(os.tmpdir(), 'codex-isolated-review-receipts');
   fs.mkdirSync(state, {recursive:true});
   const receipt = id => path.join(state, id + '.json');
@@ -173,12 +158,9 @@ async function main() {
   try {
     const flags = ['--no-daemon','-p','reviewer','-a','never','-s','read-only','-c','agents.enabled=false',
       '-c','features.apps=false','-c','features.plugins=false','-c','features.hooks=false',
-      '-c','mcp_servers.node_repl.enabled=false','-C',cwd,
-      '-c','mcp_servers.codebase-memory-mcp.enabled=true','-c','mcp_servers.memory-decisions.enabled=true',
-      '-c','mcp_servers.memory-decisions.command='+JSON.stringify(path.join(process.env.ProgramFiles,'nodejs/npx.cmd')),
-      '-c','mcp_servers.memory-decisions.cwd='+JSON.stringify(tmp)];
+      '-c','mcp_servers.node_repl.enabled=false','-C',cwd];
     const exe = codexExecutable();
-    validateServers(exe,flags,cwd,tmp);
+    validateServers(exe,flags,cwd);
     const args = [...flags,'exec'];
     if (values.resume) args.push('resume');
     args.push('--json','--skip-git-repo-check','--output-schema',path.join(import.meta.dirname,'review-output.schema.json'),
