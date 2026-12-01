@@ -8,6 +8,12 @@ import { fileURLToPath } from 'node:url';
 
 import { buildSafeEnv } from './git_safety.mjs';
 import {
+  extractRepoMemoryDecisions,
+  parseFdEntries,
+  parseTokeiCompact,
+  resolveTrustedTool,
+} from './session_helpers.mjs';
+import {
   auditBeadsDirSafe,
   inspectBeadsStatus,
   inspectGitStatus,
@@ -249,6 +255,117 @@ describe('session_start Beads integration', () => {
       assert.equal(noGitRes.safetyOk, false);
       const failClosedRes = inspectBeadsStatus(tmpDir, { pathDirs, env, gitSafetyOk: noGitRes.safetyOk });
       assert.equal(failClosedRes.line, '- Beads: skipped (git safety preflight failed)');
+    } finally {
+      rmDirSafe(tmpDir);
+    }
+  });
+});
+
+describe('session_start memory-decisions pre-filter & fd/tokei helpers', () => {
+  it('extractRepoMemoryDecisions filters by repo name or repo:<name>, sanitizes control/bidi chars, and caps at maxChars', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-mem-'));
+    try {
+      const memPath = path.join(tmpDir, 'memory-decisions.jsonl');
+      const lines = [
+        JSON.stringify({
+          type: 'entity',
+          name: 'agent-kit CLI decision',
+          entityType: 'architecture',
+          observations: ['Use safe\u202E\tquoted paths', 'Repo:agent-kit avoids read_graph in subagents'],
+        }),
+        JSON.stringify({
+          type: 'entity',
+          name: 'unrelated-project rule',
+          entityType: 'decision',
+          observations: ['Only applies to other-repo'],
+        }),
+        JSON.stringify({
+          type: 'entity',
+          name: 'tiny',
+          entityType: 'note',
+          observations: ['repo:ui uses tokens'],
+        }),
+        JSON.stringify({ type: 'relation', from: 'agent-kit CLI decision', to: 'tiny', relationType: 'relates_to' }),
+        'not valid json',
+      ];
+      fs.writeFileSync(memPath, lines.join('\n') + '\n', 'utf8');
+
+      const out = extractRepoMemoryDecisions(memPath, ['agent-kit'], 450);
+      assert.ok(out.includes('agent-kit CLI decision'));
+      assert.ok(!out.includes('unrelated-project'));
+      assert.ok(!out.includes('\u202E'));
+      assert.ok(!out.includes('\t'));
+      assert.ok(out.length <= 450);
+
+      // Short repo name (<3 chars) requires explicit repo:<name> tag
+      const shortOut = extractRepoMemoryDecisions(memPath, ['ui'], 450);
+      assert.ok(shortOut.includes('tiny'));
+      assert.ok(!shortOut.includes('unrelated-project'));
+
+      // Strict maxChars truncation
+      const tinyOut = extractRepoMemoryDecisions(memPath, ['agent-kit'], 40);
+      assert.ok(tinyOut.length <= 40);
+      assert.ok(tinyOut.endsWith('...'));
+
+      // Missing file returns empty string
+      assert.equal(extractRepoMemoryDecisions(path.join(tmpDir, 'missing.jsonl'), ['agent-kit'], 450), '');
+    } finally {
+      rmDirSafe(tmpDir);
+    }
+  });
+
+  it('parseFdEntries, parseTokeiCompact, and resolveTrustedTool safely handle missing/relative tools and compact outputs', () => {
+    assert.equal(resolveTrustedTool('fd', ['.']), null);
+    assert.deepEqual(
+      parseFdEntries('src/index.ts/\nREADME.md\n\u202Eevil.txt\n', 2),
+      ['src/index.ts', 'README.md'],
+    );
+    const tokeiSample = [
+      '===============================================================================',
+      ' Language            Files        Lines         Code     Comments       Blanks',
+      '===============================================================================',
+      ' TypeScript             10          900          700           80          120',
+      ' CSS                     2          150          120           10           20',
+      '-------------------------------------------------------------------------------',
+      ' Total                  12         1050          820           90          140',
+      '===============================================================================',
+    ].join('\n');
+    assert.equal(parseTokeiCompact(tokeiSample), 'TypeScript:700, CSS:120 (code=820)');
+  });
+
+  it('session_start CLI injects repo-filtered memory decisions and stays <= 2400 chars', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-mem-cli-'));
+    try {
+      const repoDir = path.join(tmpDir, 'demo-ui-app');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ name: 'demo-ui-app', scripts: { test: 'node --test' } }), 'utf8');
+
+      const memPath = path.join(tmpDir, 'mem.jsonl');
+      fs.writeFileSync(
+        memPath,
+        [
+          JSON.stringify({
+            type: 'entity',
+            name: 'demo-ui-app auth rule',
+            entityType: 'business-rule',
+            observations: ['Always validate JWT issuer on demo-ui-app'],
+          }),
+          JSON.stringify({
+            type: 'entity',
+            name: 'other-app rule',
+            entityType: 'business-rule',
+            observations: ['Never shown here'],
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const out = runHook({ cwd: repoDir }, { ...process.env, MEMORY_DECISIONS_PATH: memPath });
+      const msg = out?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+      assert.ok(msg.length > 0 && msg.length <= 2400);
+      assert.ok(msg.includes('- Memory decisions:'));
+      assert.ok(msg.includes('demo-ui-app auth rule'));
+      assert.ok(!msg.includes('other-app rule'));
     } finally {
       rmDirSafe(tmpDir);
     }

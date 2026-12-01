@@ -13,4 +13,4 @@ Separe estritamente o uso dos dois servidores MCP de memória:
 
 2. **`memory-decisions` (`@modelcontextprotocol/server-memory`) = Regras de negócio, decisões de arquitetura e preferências do projeto:**
    - **Agente principal (Leitura + Escrita):** Consulte antes de planejar e **registre** aqui regras de negócio, decisões de arquitetura (*por que* algo foi feito) e preferências explícitas do usuário/projeto (`create_entities`, `create_relations`, `add_observations`).
-   - **Subagentes (`dev` e `reviewer` — Somente Leitura):** Têm acesso restrito a `read_graph`, `search_nodes` e `open_nodes` para consultar contexto e decisões sem mutar a memória compartilhada.
+   - **Subagentes (`dev`, `reviewer` e `design` — Somente Leitura):** Têm acesso restrito a `search_nodes` e `open_nodes` (nunca `read_graph`) para consultar contexto e decisões sem mutar a memória compartilhada.

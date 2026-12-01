@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { formatMemoryGcReport, runMemoryGc } from '../core/scripts/memory-gc.mjs';
 import { installAntigravity } from './adapters/antigravity.mjs';
 import { installClaude } from './adapters/claude.mjs';
 import { installCodex } from './adapters/codex.mjs';
@@ -12,12 +14,15 @@ import { formatBackupTimestamp } from './lib/fs-safe.mjs';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VALID_HARNESSES = ['antigravity', 'codex', 'claude'];
 
-const DOCTOR_TOOLS = [
+export const DOCTOR_TOOLS = [
   { name: 'node', required: true, installWin: 'winget install OpenJS.NodeJS.LTS' },
   { name: 'git', required: true, installWin: 'winget install Git.Git' },
   { name: 'gh', required: false, installWin: 'winget install GitHub.cli' },
   { name: 'rg', required: false, installWin: 'winget install BurntSushi.ripgrep.MSVC' },
   { name: 'fd', required: false, installWin: 'winget install sharkdp.fd' },
+  { name: 'tokei', required: false, installWin: 'winget install XAMPPRocky.tokei' },
+  { name: 'biome', required: false, installWin: 'winget install biomejs.biome' },
+  { name: 'oxlint', required: false, installWin: 'npm install -g oxlint' },
   { name: 'jq', required: false, installWin: 'winget install jqlang.jq' },
   { name: 'yq', required: false, installWin: 'winget install MikeFarah.yq' },
   { name: 'ast-grep', required: false, installWin: 'winget install ast-grep.ast-grep' },
@@ -43,6 +48,8 @@ export function parseCliArgs(argv) {
     skipPull: false,
     bootstrap: false,
     apply: false,
+    path: false,
+    file: null,
     help: false,
   };
 
@@ -54,8 +61,15 @@ export function parseCliArgs(argv) {
     else if (arg === '--skip-pull') flags.skipPull = true;
     else if (arg === '--bootstrap') flags.bootstrap = true;
     else if (arg === '--apply') flags.apply = true;
+    else if (arg === '--path') flags.path = true;
     else if (arg === '--help' || arg === '-h') flags.help = true;
-    else if (arg === '--harness') {
+    else if (arg === '--file') {
+      const val = args[++i];
+      if (!val) throw new Error('--file requires a path');
+      flags.file = val;
+    } else if (arg.startsWith('--file=')) {
+      flags.file = arg.slice('--file='.length);
+    } else if (arg === '--harness') {
       const val = args[++i];
       if (!val) throw new Error('--harness requires a comma-separated value');
       flags.harnesses.push(...val.split(',').map((s) => s.trim()).filter(Boolean));
@@ -97,9 +111,101 @@ export function runInstall(ctx, flags) {
   return reports;
 }
 
+export function normalizePathEntry(p) {
+  return String(p || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+}
+
+export function computeUserPathUpdate(currentRawPath, binDir) {
+  const normBin = normalizePathEntry(binDir);
+  const parts = String(currentRawPath || '')
+    .split(';')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.some((p) => normalizePathEntry(p) === normBin)) {
+    return { changed: false, nextPath: String(currentRawPath || '') };
+  }
+  const cleanBin = String(binDir).trim().replace(/[\\/]+$/, '');
+  const nextPath = parts.length > 0 ? `${parts.join(';')};${cleanBin}` : cleanBin;
+  return { changed: true, nextPath };
+}
+
+export function parseRegQueryPathOutput(stdout) {
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const m = /^\s*Path\s+(REG_EXPAND_SZ|REG_SZ)\s*(.*)$/i.exec(line);
+    if (m) {
+      return { matched: true, type: m[1].toUpperCase(), value: m[2] || '' };
+    }
+  }
+  return { matched: false, type: 'REG_EXPAND_SZ', value: '' };
+}
+
+function defaultRegRunner(args) {
+  return spawnSync('reg', args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    shell: false,
+    timeout: 5000,
+  });
+}
+
+export function ensureBinInUserPath(ctx, { dryRun = false, apply = true, regRunner = null, platform = process.platform } = {}) {
+  const binDir = path.join(ctx.repoRoot, 'bin');
+  if (platform !== 'win32') {
+    return { status: 'skipped', reason: 'non-Windows', binDir };
+  }
+  const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT);
+  const isIsolatedHome = path.resolve(ctx.homeDir).toLowerCase() !== path.resolve(os.homedir()).toLowerCase();
+  if (!regRunner && (isTestEnv || isIsolatedHome)) {
+    return { status: 'skipped', reason: 'test or isolated homeDir', binDir };
+  }
+
+  const runReg = regRunner || defaultRegRunner;
+  const q = runReg(['query', 'HKCU\\Environment', '/v', 'Path']);
+  if (q.error) {
+    return { status: 'skipped', reason: `reg query error: ${q.error.message}`, binDir };
+  }
+
+  let parsed;
+  if (q.status === 0) {
+    parsed = parseRegQueryPathOutput(q.stdout);
+    if (!parsed.matched) {
+      return { status: 'skipped', reason: 'unexpected reg query output format', binDir };
+    }
+  } else if (q.status === 1) {
+    // Only treat Path as missing/empty if HKCU\Environment itself is readable
+    const envCheck = runReg(['query', 'HKCU\\Environment']);
+    if (envCheck.error || envCheck.status !== 0) {
+      return { status: 'skipped', reason: 'HKCU\\Environment unreadable', binDir };
+    }
+    parsed = { matched: true, type: 'REG_EXPAND_SZ', value: '' };
+  } else {
+    return { status: 'skipped', reason: `reg query exited ${q.status}`, binDir };
+  }
+
+  const { changed, nextPath } = computeUserPathUpdate(parsed.value, binDir);
+  if (!changed) {
+    return { status: 'unchanged', binDir };
+  }
+  if (dryRun || !apply) {
+    return { status: 'would-add', binDir, nextPath };
+  }
+
+  const add = runReg(['add', 'HKCU\\Environment', '/v', 'Path', '/t', parsed.type, '/d', nextPath, '/f']);
+  if (add.error || add.status !== 0) {
+    throw new Error(`Failed to update HKCU\\Environment\\Path: ${add.stderr || add.error?.message || `exit ${add.status}`}`);
+  }
+  return { status: 'updated', binDir };
+}
+
 export function runDoctor(ctx, flags) {
+  const envPath = ctx.env.PATH || process.env.PATH || '';
+  const npmBinDir = process.platform === 'win32' && ctx.env.APPDATA ? path.join(ctx.env.APPDATA, 'npm') : '';
+  const doctorSearchPath = npmBinDir && !envPath.toLowerCase().includes(npmBinDir.toLowerCase())
+    ? `${envPath}${path.delimiter}${npmBinDir}`
+    : envPath;
+
   const checks = DOCTOR_TOOLS.map((tool) => {
-    let found = findExecutableInPath(tool.name, ctx.env.PATH || process.env.PATH || '');
+    let found = findExecutableInPath(tool.name, doctorSearchPath);
     if (!found && tool.name === 'codebase-memory-mcp' && fs.existsSync(ctx.codebaseMemoryBin)) {
       found = ctx.codebaseMemoryBin;
     }
@@ -110,15 +216,29 @@ export function runDoctor(ctx, flags) {
     return { ...tool, ok: Boolean(found), path: found };
   });
 
+  const binDir = path.join(ctx.repoRoot, 'bin');
+  const binInProcessPath = envPath
+    .split(path.delimiter)
+    .some((p) => normalizePathEntry(p) === normalizePathEntry(binDir));
+  let binInUserPath = binInProcessPath;
+  if (!binInUserPath && process.platform === 'win32' && !process.env.NODE_TEST_CONTEXT) {
+    const q = defaultRegRunner(['query', 'HKCU\\Environment', '/v', 'Path']);
+    if (!q.error && q.status === 0) {
+      const parsed = parseRegQueryPathOutput(q.stdout);
+      binInUserPath = parsed.matched && !computeUserPathUpdate(parsed.value, binDir).changed;
+    }
+  }
+
   const envChecks = [
     { name: 'CONTEXT7_API_KEY', required: false, ok: Boolean(ctx.context7ApiKey) },
     { name: 'opengrep-rules', required: false, ok: fs.existsSync(ctx.opengrepRulesDir), path: ctx.opengrepRulesDir },
+    { name: 'agent-kit bin PATH', required: false, ok: binInUserPath, path: binDir },
   ];
 
   const missingRequired = checks.filter((c) => c.required && !c.ok);
   const missingOptional = checks.filter((c) => !c.required && !c.ok);
 
-  if (flags.bootstrap && flags.apply) {
+  if (flags.bootstrap && flags.apply && !flags.dryRun) {
     for (const tool of [...missingRequired, ...missingOptional]) {
       if (tool.installWin.startsWith('winget ')) {
         const parts = tool.installWin.split(' ');
@@ -131,7 +251,15 @@ export function runDoctor(ctx, flags) {
     }
   }
 
-  return { checks, envChecks, missingRequired, missingOptional };
+  let pathResult = null;
+  if ((flags.bootstrap && flags.apply) || flags.path) {
+    pathResult = ensureBinInUserPath(ctx, {
+      dryRun: flags.dryRun,
+      apply: Boolean(flags.apply),
+    });
+  }
+
+  return { checks, envChecks, missingRequired, missingOptional, pathResult };
 }
 
 function printInstallReports(reports, dryRun) {
@@ -182,13 +310,26 @@ function printDoctorReport(doc, flags) {
   }
 }
 
+function printPathResult(pathResult, dryRun) {
+  if (!pathResult || pathResult.status === 'skipped') return;
+  const prefix = dryRun ? '[dry-run] ' : '';
+  if (pathResult.status === 'unchanged') {
+    console.log(`\n${prefix}User PATH: ${pathResult.binDir} already registered.`);
+  } else if (pathResult.status === 'would-add') {
+    console.log(`\n${prefix}User PATH: would append ${pathResult.binDir} to HKCU\\Environment\\Path.`);
+  } else if (pathResult.status === 'updated') {
+    console.log(`\nUser PATH: appended ${pathResult.binDir} to HKCU\\Environment\\Path (open a new shell to pick up changes).`);
+  }
+}
+
 function printHelp() {
   console.log(`agent-kit CLI
 
 Usage:
-  agent-kit install [--harness antigravity,codex,claude | --all] [--dry-run] [--no-backup]
-  agent-kit update  [--harness antigravity,codex,claude | --all] [--skip-pull] [--dry-run] [--no-backup]
-  agent-kit doctor  [--bootstrap] [--apply]
+  agent-kit install   [--harness antigravity,codex,claude | --all] [--path] [--dry-run] [--no-backup]
+  agent-kit update    [--harness antigravity,codex,claude | --all] [--skip-pull] [--path] [--dry-run] [--no-backup]
+  agent-kit doctor    [--bootstrap] [--path] [--apply] [--dry-run]
+  agent-kit memory-gc [--apply] [--file <path>]
 `);
 }
 
@@ -204,6 +345,8 @@ export function main(argv = process.argv.slice(2)) {
   if (command === 'install') {
     const reports = runInstall(ctx, flags);
     printInstallReports(reports, flags.dryRun);
+    const pathResult = ensureBinInUserPath(ctx, { dryRun: flags.dryRun, apply: true });
+    printPathResult(pathResult, flags.dryRun);
     return 0;
   }
 
@@ -221,13 +364,25 @@ export function main(argv = process.argv.slice(2)) {
     }
     const reports = runInstall(ctx, flags);
     printInstallReports(reports, flags.dryRun);
+    const pathResult = ensureBinInUserPath(ctx, { dryRun: flags.dryRun, apply: true });
+    printPathResult(pathResult, flags.dryRun);
     return 0;
   }
 
   if (command === 'doctor') {
     const doc = runDoctor(ctx, flags);
     printDoctorReport(doc, flags);
+    printPathResult(doc.pathResult, flags.dryRun);
     return doc.missingRequired.length > 0 ? 1 : 0;
+  }
+
+  if (command === 'memory-gc') {
+    const rep = runMemoryGc({
+      filePath: flags.file || ctx.memoryDecisionsPath,
+      apply: Boolean(flags.apply && !flags.dryRun),
+    });
+    console.log(formatMemoryGcReport(rep));
+    return 0;
   }
 
   throw new Error(`Unknown command: ${command}`);

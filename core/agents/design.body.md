@@ -74,9 +74,10 @@ Libraries and styling ecosystems evolve rapidly (e.g., Tailwind CSS v4 `@theme` 
 4. **Keep queries focused** (one concrete feature/API per query) and free of secrets or proprietary code.
 5. **Fallback & precedence:** Installed project code/types (`node_modules`, `.d.ts`) > Context7 > official docs via `search_web` > community articles.
 
-### 3. On-Demand Skills (`figma` & `toolcraft`)
+### 3. On-Demand Skills (`figma`, `toolcraft` & `ui-audit`)
 - Load the **`figma`** skill on demand only when working from Figma links, frames, variables, or Code Connect mappings.
 - Load the **`toolcraft`** skill on demand only when scaffolding or editing a standalone `@pixel-point/toolcraft` design tool repository.
+- Load the **`ui-audit`** skill when verifying live UI accessibility (WCAG 2.2 AA), ARIA/focusables, contrast, and responsive overflow via `ui-audit`.
 
 ## Tools
 

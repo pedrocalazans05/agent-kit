@@ -11,9 +11,14 @@ import {
   buildAugmentedEnv,
   buildCompactStdoutSummary,
   collectBeadsContext,
+  detectLanguage,
+  finalizeCompilerChecks,
   parseArgs,
+  parseBiomeOutput,
   parseChangedLineRanges,
   parseCtagsJsonOutput,
+  parseOxlintOutput,
+  parseTscOutput,
   partitionOpengrepFindings,
   redactSecretsInDiff,
   resolveTrustedExecutable,
@@ -705,5 +710,63 @@ describe('collect_review_context CLI integration on synthetic git repo', () => {
     } finally {
       rmDirSafe(tmpDir);
     }
+  });
+
+  it('detectLanguage and JS/TS/CSS compiler diagnostic parsers classify biome, oxlint, and tsc outputs accurately', () => {
+    assert.equal(detectLanguage('src/styles/app.css'), 'css');
+    assert.equal(detectLanguage('tsconfig.jsonc'), 'json');
+
+    const changed = new Set(['src/app.ts', 'src/styles.css']);
+    const matches = (p) => {
+      const norm = p.replace(/\\/g, '/').toLowerCase();
+      return [...changed].some((c) => norm.includes(c));
+    };
+
+    const biomeOut = [
+      '\x1b[31msrc/app.ts:12:5 lint/correctness/noUnusedVariables ━━━\x1b[0m',
+      'src/styles.css:4:1 format ━━━',
+      'src/other.ts:2:1 lint/style/useConst ━━━',
+    ].join('\n');
+    const biomeDiags = parseBiomeOutput(biomeOut, matches);
+    assert.equal(biomeDiags.length, 2);
+    assert.equal(biomeDiags[0].tool, 'biome');
+    assert.equal(biomeDiags[0].severity, 'error');
+    assert.equal(biomeDiags[1].severity, 'warning');
+
+    const oxlintOut = [
+      'src/app.ts:8:10: `x` is never used [Warning/no-unused-vars]',
+      'src/app.ts:15:3: Unreachable code [Error/no-unreachable]',
+      'src/other.js:1:1: Ignored file [Warning/rule]',
+    ].join('\n');
+    const oxDiags = parseOxlintOutput(oxlintOut, matches);
+    assert.equal(oxDiags.length, 2);
+    assert.equal(oxDiags[0].severity, 'warning');
+    assert.equal(oxDiags[1].severity, 'error');
+
+    const tscOut = [
+      'src/app.ts(22,7): error TS2322: Type "string" is not assignable to type "number".',
+      'src/other.ts(5,1): error TS2304: Cannot find name "foo".',
+    ].join('\n');
+    const tscParsed = parseTscOutput(tscOut, matches);
+    assert.equal(tscParsed.all.length, 2);
+    assert.equal(tscParsed.inDiff.length, 1);
+    assert.equal(tscParsed.inDiff[0].tool, 'tsc');
+    assert.equal(tscParsed.inDiff[0].severity, 'error');
+
+    // Cross-file compiler failure with 0 in-diff diagnostics must never report status === 'ok'
+    const crossFileRes = finalizeCompilerChecks(
+      [{ tool: 'tsc --noEmit', ok: false, duration_ms: 50, total_diagnostics: 1, in_diff_count: 0 }],
+      [],
+      [{ tool: 'tsc', severity: 'error', message: 'src/caller.ts(10,2): error TS2345: Argument mismatch' }],
+    );
+    assert.equal(crossFileRes.status, 'findings');
+    assert.equal(crossFileRes.cross_file_diagnostics.length, 1);
+
+    const errRes = finalizeCompilerChecks(
+      [{ tool: 'cargo check --all-targets', ok: false, duration_ms: 100, total_diagnostics: 0, in_diff_count: 0 }],
+      [],
+      [],
+    );
+    assert.equal(errRes.status, 'error');
   });
 });

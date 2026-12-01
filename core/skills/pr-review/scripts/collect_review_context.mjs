@@ -49,7 +49,7 @@ const GIT_SAFE_PREFIX = [
   'diff.external=',
 ];
 
-const WINGET_PKG_PATTERN = /^(AquaSecurity\.Trivy|BurntSushi\.ripgrep|ast-grep\.ast-grep|jqlang\.jq|sharkdp\.hyperfine|UniversalCtags\.Ctags|Wilfred\.difftastic|nextest\.cargo-nextest|Mozilla\.sccache|astral-sh\.uv|GasTownHall\.Beads)/i;
+const WINGET_PKG_PATTERN = /^(AquaSecurity\.Trivy|BurntSushi\.ripgrep|ast-grep\.ast-grep|jqlang\.jq|sharkdp\.hyperfine|UniversalCtags\.Ctags|Wilfred\.difftastic|nextest\.cargo-nextest|Mozilla\.sccache|astral-sh\.uv|GasTownHall\.Beads|XAMPPRocky\.tokei|biomejs\.biome)/i;
 
 const ISSUE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const BEADS_MAX_TITLE_CHARS = 200;
@@ -182,6 +182,9 @@ export function buildAugmentedEnv(baseEnv = process.env) {
   const userProfile = env.USERPROFILE || env.HOME;
   if (userProfile) {
     extra.push(path.join(userProfile, '.cargo', 'bin'));
+  }
+  if (process.platform === 'win32' && env.APPDATA) {
+    extra.push(path.join(env.APPDATA, 'npm'));
   }
 
   // Discover WinGet Links and Package directories (including 1-level nested binary subdirs)
@@ -503,6 +506,9 @@ export function detectLanguage(relPath) {
     '.yml': 'yaml',
     '.yaml': 'yaml',
     '.json': 'json',
+    '.jsonc': 'json',
+    '.css': 'css',
+    '.scss': 'css',
     '.html': 'html',
     '.htm': 'html',
     '.sol': 'solidity',
@@ -1951,16 +1957,180 @@ export function redactSecretsInDiff(diffText, secrets = [], diffLineSecrets = []
   return out.join('\n');
 }
 
+const CMD_METACHAR_RE = /[&|<>^%!\r\n"]/;
+
+function stripAnsiSimple(text) {
+  return String(text || '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+}
+
+function tryUnwrapNpmCmdShim(cmdFilePath) {
+  try {
+    const text = fs.readFileSync(cmdFilePath, 'utf8');
+    const m = /"%?~?dp0%?[\\/]+([^"\r\n]+\.(?:m?c?js))"/i.exec(text);
+    if (m) {
+      const target = path.resolve(path.dirname(cmdFilePath), m[1]);
+      if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+        return target;
+      }
+    }
+  } catch {
+    // Ignore unreadable shims
+  }
+  return null;
+}
+
+function resolveJsToolCommand(cmdName, repoDir, env, { allowLocalNodeModules = false, extraArgs = [] } = {}) {
+  const nativeExe = resolveTrustedExecutable(cmdName, env);
+  if (nativeExe) {
+    return { command: nativeExe, prefixArgs: [], display: nativeExe };
+  }
+
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const trustedDirs = (env.Path || env.PATH || '').split(sep).filter((d) => d && path.isAbsolute(d));
+  const candidates = [];
+  if (allowLocalNodeModules && repoDir) {
+    candidates.push({ dir: path.join(repoDir, 'node_modules', '.bin'), localOnlyNode: true });
+  }
+  for (const dir of trustedDirs) {
+    candidates.push({ dir, localOnlyNode: false });
+  }
+
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat'] : [''];
+  for (const { dir, localOnlyNode } of candidates) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, `${cmdName}${ext}`);
+      try {
+        if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) continue;
+        if (process.platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
+          const jsTarget = tryUnwrapNpmCmdShim(candidate);
+          if (jsTarget) {
+            if (localOnlyNode) {
+              const nmRoot = path.resolve(repoDir, 'node_modules').toLowerCase() + path.sep;
+              if (!path.resolve(jsTarget).toLowerCase().startsWith(nmRoot)) continue;
+            }
+            return { command: process.execPath, prefixArgs: [jsTarget], display: candidate };
+          }
+          if (
+            !localOnlyNode &&
+            !CMD_METACHAR_RE.test(candidate) &&
+            !extraArgs.some((a) => CMD_METACHAR_RE.test(String(a)))
+          ) {
+            return { command: env.ComSpec || 'cmd.exe', prefixArgs: ['/d', '/c', candidate], display: candidate };
+          }
+          continue;
+        }
+        if (localOnlyNode) continue;
+        return { command: candidate, prefixArgs: [], display: candidate };
+      } catch {
+        // Continue searching
+      }
+    }
+  }
+  return null;
+}
+
+export function parseBiomeOutput(output, matchesChangedFile = null) {
+  const clean = stripAnsiSimple(output);
+  const diagnostics = [];
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const m = /^(.+?):(\d+):(\d+)\s+([a-zA-Z0-9_/-]+)\b/.exec(line);
+    if (!m) continue;
+    if (matchesChangedFile && !matchesChangedFile(m[1])) continue;
+    const cat = m[4];
+    diagnostics.push({
+      tool: 'biome',
+      severity: /(?:^|\/)(?:parse|error)|lint\/correctness/i.test(cat) ? 'error' : 'warning',
+      message: line.slice(0, 300),
+    });
+  }
+  return diagnostics;
+}
+
+export function parseOxlintOutput(output, matchesChangedFile = null) {
+  const clean = stripAnsiSimple(output);
+  const diagnostics = [];
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const m = /^(.+?):(\d+):(\d+):\s*(.+)$/.exec(line);
+    if (!m) continue;
+    if (matchesChangedFile && !matchesChangedFile(m[1])) continue;
+    diagnostics.push({
+      tool: 'oxlint',
+      severity: /\[Error(?:\/|\])/i.test(m[4]) ? 'error' : 'warning',
+      message: line.slice(0, 300),
+    });
+  }
+  return diagnostics;
+}
+
+export function parseTscOutput(output, matchesChangedFile = null) {
+  const clean = stripAnsiSimple(output);
+  const all = [];
+  const inDiff = [];
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const m = /^(.+?)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+):\s*(.+)$/i.exec(line);
+    if (!m) continue;
+    const entry = {
+      tool: 'tsc',
+      severity: m[4].toLowerCase() === 'error' ? 'error' : 'warning',
+      message: line.slice(0, 300),
+    };
+    all.push(entry);
+    if (!matchesChangedFile || matchesChangedFile(m[1])) {
+      inDiff.push(entry);
+    }
+  }
+  return { all, inDiff };
+}
+
+export function finalizeCompilerChecks(checks, inDiffDiagnostics, crossFileDiagnostics = []) {
+  if (!checks || checks.length === 0) {
+    return {
+      status: 'unavailable',
+      reason: 'no matching local compiler/linter for changed files',
+      checks: [],
+      in_diff_diagnostics: [],
+      cross_file_diagnostics: [],
+      total_errors_in_diff: 0,
+      total_warnings_in_diff: 0,
+    };
+  }
+
+  const totalErrors = inDiffDiagnostics.filter((d) => d.severity === 'error').length;
+  const totalWarnings = inDiffDiagnostics.filter((d) => d.severity === 'warning').length;
+  const hasAnyDiagnostics = totalErrors > 0 || totalWarnings > 0 || crossFileDiagnostics.length > 0 || checks.some((c) => c.total_diagnostics > 0);
+  const hasFailedCheck = checks.some((c) => !c.ok);
+
+  let status = 'ok';
+  if (hasAnyDiagnostics) {
+    status = 'findings';
+  } else if (hasFailedCheck) {
+    status = 'error';
+  }
+
+  return {
+    status,
+    checks,
+    in_diff_diagnostics: inDiffDiagnostics,
+    cross_file_diagnostics: crossFileDiagnostics,
+    total_errors_in_diff: totalErrors,
+    total_warnings_in_diff: totalWarnings,
+  };
+}
+
 function runCompilerChecks(repoDir, changedFiles, env) {
   const existingChanged = (changedFiles || []).filter((f) => f.status !== 'D');
   if (existingChanged.length === 0) {
-    return { status: 'skipped', reason: 'no non-deleted files', checks: [], in_diff_diagnostics: [], total_errors_in_diff: 0, total_warnings_in_diff: 0 };
+    return { status: 'skipped', reason: 'no non-deleted files', checks: [], in_diff_diagnostics: [], cross_file_diagnostics: [], total_errors_in_diff: 0, total_warnings_in_diff: 0 };
   }
 
   const changedPathSet = new Set(existingChanged.map((f) => normalizeRelPath(f.path).toLowerCase()));
   const langs = new Set(existingChanged.map((f) => f.language));
   const checks = [];
   const inDiffDiagnostics = [];
+  const crossFileDiagnostics = [];
 
   const matchesChangedFile = (line) => {
     const normLine = line.replace(/\\/g, '/').toLowerCase();
@@ -1968,6 +2138,17 @@ function runCompilerChecks(repoDir, changedFiles, env) {
       if (normLine.includes(rel)) return true;
     }
     return false;
+  };
+
+  const pushFallbackErrorIfNeeded = (tool, res, diagCount) => {
+    if (!res.ok && diagCount === 0) {
+      const detail = stripAnsiSimple(res.error || res.stderr || res.stdout || `exit ${res.status}`).trim();
+      crossFileDiagnostics.push({
+        tool,
+        severity: 'error',
+        message: (detail || `${tool} failed with exit ${res.status}`).slice(0, 300),
+      });
+    }
   };
 
   // 1. Rust: cargo check --all-targets --message-format=short
@@ -1982,6 +2163,7 @@ function runCompilerChecks(repoDir, changedFiles, env) {
       const lines = `${res.stdout}\n${res.stderr}`.split(/\r?\n/).filter(Boolean);
       const diagLines = lines.filter((l) => /:\d+:\d+:\s*(warning|error)(\[[^\]]+\])?:/i.test(l));
       const inDiff = diagLines.filter(matchesChangedFile);
+      const outside = diagLines.filter((d) => !matchesChangedFile(d));
       checks.push({
         tool: 'cargo check --all-targets',
         ok: res.ok,
@@ -1997,6 +2179,16 @@ function runCompilerChecks(repoDir, changedFiles, env) {
           message: d.slice(0, 300),
         });
       }
+      if (!res.ok && inDiff.length === 0) {
+        for (const d of outside.slice(0, 10)) {
+          crossFileDiagnostics.push({
+            tool: 'cargo',
+            severity: /:\s*error(\[|:)/i.test(d) ? 'error' : 'warning',
+            message: d.slice(0, 300),
+          });
+        }
+      }
+      pushFallbackErrorIfNeeded('cargo', res, diagLines.length);
     }
   }
 
@@ -2024,6 +2216,7 @@ function runCompilerChecks(repoDir, changedFiles, env) {
       for (const d of diagLines.slice(0, 30)) {
         inDiffDiagnostics.push({ tool: 'ruff', severity: 'warning', message: d.slice(0, 300) });
       }
+      pushFallbackErrorIfNeeded('ruff', res, diagLines.length);
     }
   }
 
@@ -2036,6 +2229,7 @@ function runCompilerChecks(repoDir, changedFiles, env) {
         .split(/\r?\n/)
         .filter((l) => /\.go:\d+/.test(l));
       const inDiff = diagLines.filter(matchesChangedFile);
+      const outside = diagLines.filter((d) => !matchesChangedFile(d));
       checks.push({
         tool: 'go vet ./...',
         ok: res.ok,
@@ -2047,22 +2241,100 @@ function runCompilerChecks(repoDir, changedFiles, env) {
       for (const d of inDiff.slice(0, 30)) {
         inDiffDiagnostics.push({ tool: 'go vet', severity: 'warning', message: d.slice(0, 300) });
       }
+      if (!res.ok && inDiff.length === 0) {
+        for (const d of outside.slice(0, 10)) {
+          crossFileDiagnostics.push({ tool: 'go vet', severity: 'warning', message: d.slice(0, 300) });
+        }
+      }
+      pushFallbackErrorIfNeeded('go vet', res, diagLines.length);
     }
   }
 
-  if (checks.length === 0) {
-    return { status: 'unavailable', reason: 'no matching local compiler/linter for changed files', checks: [], in_diff_diagnostics: [], total_errors_in_diff: 0, total_warnings_in_diff: 0 };
+  // 4. Biome: biome check on changed JS/TS/CSS/JSON files
+  const biomeFiles = existingChanged
+    .filter((f) => /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|css|scss|json|jsonc)$/i.test(f.path))
+    .map((f) => f.path);
+  if (biomeFiles.length > 0) {
+    const biomeCmd = resolveJsToolCommand('biome', repoDir, env, {
+      allowLocalNodeModules: true,
+      extraArgs: ['check', '--no-errors-on-unmatched', ...biomeFiles],
+    });
+    if (biomeCmd) {
+      const args = [...biomeCmd.prefixArgs, 'check', '--no-errors-on-unmatched', ...biomeFiles];
+      const res = runCmd(biomeCmd.command, args, { cwd: repoDir, env, timeoutMs: 20000 });
+      const diags = parseBiomeOutput(`${res.stdout}\n${res.stderr}`, matchesChangedFile);
+      checks.push({
+        tool: 'biome check',
+        ok: res.ok,
+        duration_ms: res.durationMs,
+        total_diagnostics: diags.length,
+        in_diff_count: diags.length,
+        ...(res.error ? { error: res.error } : {}),
+      });
+      for (const d of diags.slice(0, 30)) {
+        inDiffDiagnostics.push(d);
+      }
+      pushFallbackErrorIfNeeded('biome', res, diags.length);
+    }
   }
 
-  const totalErrors = inDiffDiagnostics.filter((d) => d.severity === 'error').length;
-  const totalWarnings = inDiffDiagnostics.filter((d) => d.severity === 'warning').length;
-  return {
-    status: totalErrors > 0 || totalWarnings > 0 ? 'findings' : 'ok',
-    checks,
-    in_diff_diagnostics: inDiffDiagnostics,
-    total_errors_in_diff: totalErrors,
-    total_warnings_in_diff: totalWarnings,
-  };
+  // 5. Oxlint: oxlint on changed JS/TS files
+  const jsTsFiles = existingChanged
+    .filter((f) => /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts)$/i.test(f.path))
+    .map((f) => f.path);
+  if (jsTsFiles.length > 0) {
+    const oxlintCmd = resolveJsToolCommand('oxlint', repoDir, env, {
+      allowLocalNodeModules: true,
+      extraArgs: ['--format', 'unix', ...jsTsFiles],
+    });
+    if (oxlintCmd) {
+      const args = [...oxlintCmd.prefixArgs, '--format', 'unix', ...jsTsFiles];
+      const res = runCmd(oxlintCmd.command, args, { cwd: repoDir, env, timeoutMs: 20000 });
+      const diags = parseOxlintOutput(`${res.stdout}\n${res.stderr}`, matchesChangedFile);
+      checks.push({
+        tool: 'oxlint',
+        ok: res.ok,
+        duration_ms: res.durationMs,
+        total_diagnostics: diags.length,
+        in_diff_count: diags.length,
+        ...(res.error ? { error: res.error } : {}),
+      });
+      for (const d of diags.slice(0, 30)) {
+        inDiffDiagnostics.push(d);
+      }
+      pushFallbackErrorIfNeeded('oxlint', res, diags.length);
+    }
+  }
+
+  // 6. TypeScript: tsc --noEmit when tsconfig.json exists and TS files changed
+  if (langs.has('typescript') && fs.existsSync(path.join(repoDir, 'tsconfig.json'))) {
+    const tscCmd = resolveJsToolCommand('tsc', repoDir, env, { allowLocalNodeModules: true });
+    if (tscCmd) {
+      const args = [...tscCmd.prefixArgs, '--noEmit', '--pretty', 'false'];
+      const res = runCmd(tscCmd.command, args, { cwd: repoDir, env, timeoutMs: 45000 });
+      const parsed = parseTscOutput(`${res.stdout}\n${res.stderr}`, matchesChangedFile);
+      checks.push({
+        tool: 'tsc --noEmit',
+        ok: res.ok,
+        duration_ms: res.durationMs,
+        total_diagnostics: parsed.all.length,
+        in_diff_count: parsed.inDiff.length,
+        ...(res.error ? { error: res.error } : {}),
+      });
+      for (const d of parsed.inDiff.slice(0, 30)) {
+        inDiffDiagnostics.push(d);
+      }
+      if (!res.ok && parsed.inDiff.length === 0) {
+        const inDiffMsgs = new Set(parsed.inDiff.map((d) => d.message));
+        for (const d of parsed.all.filter((x) => !inDiffMsgs.has(x.message)).slice(0, 10)) {
+          crossFileDiagnostics.push(d);
+        }
+      }
+      pushFallbackErrorIfNeeded('tsc', res, parsed.all.length);
+    }
+  }
+
+  return finalizeCompilerChecks(checks, inDiffDiagnostics, crossFileDiagnostics);
 }
 
 function computeRiskSummary(changedFiles, diffText, trivySecrets = [], compilerChecks = null) {
@@ -2074,6 +2346,9 @@ function computeRiskSummary(changedFiles, diffText, trivySecrets = [], compilerC
   if (trivySecrets.length > 0) signals.push('hardcoded_secrets_detected');
   if (compilerChecks?.total_errors_in_diff > 0) signals.push('compiler_errors_in_diff');
   if (compilerChecks?.total_warnings_in_diff > 0) signals.push('compiler_warnings_in_diff');
+  if (compilerChecks?.cross_file_diagnostics?.length > 0 || compilerChecks?.status === 'error') {
+    signals.push('compiler_check_failed_or_cross_file_diagnostics');
+  }
   if (changedFiles.length > 15) signals.push('large_scope_gt_15_files_audit_all_conflicts');
   if (changedFiles.some((f) => f.risk_flags.includes('security_sensitive_path'))) signals.push('security_sensitive_files_touched');
   if (changedFiles.some((f) => f.risk_flags.includes('dependency_manifest'))) signals.push('dependencies_changed');
@@ -2181,7 +2456,7 @@ export function buildCompactStdoutSummary(fullReport, { budgetChars = STDOUT_BUD
     linked_issue: compactLinkedIssue,
   };
 
-  const ccFull = fullReport.compiler_checks || { status: 'unavailable', checks: [], in_diff_diagnostics: [], total_errors_in_diff: 0, total_warnings_in_diff: 0 };
+  const ccFull = fullReport.compiler_checks || { status: 'unavailable', checks: [], in_diff_diagnostics: [], cross_file_diagnostics: [], total_errors_in_diff: 0, total_warnings_in_diff: 0 };
   const compactCompilerChecks = {
     status: ccFull.status,
     ...(ccFull.reason ? { reason: ccFull.reason } : {}),
@@ -2189,6 +2464,9 @@ export function buildCompactStdoutSummary(fullReport, { budgetChars = STDOUT_BUD
     total_errors_in_diff: ccFull.total_errors_in_diff ?? 0,
     total_warnings_in_diff: ccFull.total_warnings_in_diff ?? 0,
     in_diff_diagnostics: (ccFull.in_diff_diagnostics || []).slice(0, 15),
+    ...((ccFull.cross_file_diagnostics || []).length > 0
+      ? { cross_file_diagnostics: ccFull.cross_file_diagnostics.slice(0, 10) }
+      : {}),
   };
 
   const summary = {

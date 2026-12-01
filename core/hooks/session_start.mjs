@@ -19,6 +19,13 @@ import {
   safeQuote,
   safeReadText,
 } from './git_safety.mjs';
+import {
+  collectFdAndTokeiSummary,
+  collectRepoNames,
+  extractRepoMemoryDecisions,
+  resolveMemoryDecisionsPath,
+  truncateCodePointSafe,
+} from './session_helpers.mjs';
 
 const MAX_MESSAGE_CHARS = 2400;
 
@@ -688,15 +695,7 @@ function collectRepoRules(targetDir, gitRoot) {
 }
 
 export function truncateMessageUtf16(message, maxChars = MAX_MESSAGE_CHARS) {
-  if (message.length <= maxChars) return message;
-  const suffix = '\n... [snapshot truncated]';
-  const maxBody = Math.max(0, maxChars - suffix.length);
-  let out = '';
-  for (const ch of Array.from(message)) {
-    if (out.length + ch.length > maxBody) break;
-    out += ch;
-  }
-  return `${out}${suffix}`;
+  return truncateCodePointSafe(message, maxChars, '\n... [snapshot truncated]');
 }
 
 function main() {
@@ -756,6 +755,11 @@ function main() {
   }
 
   const beadsInfo = inspectBeadsStatus(beadsRoot, { pathDirs, env, gitSafetyOk });
+  const repoNames = collectRepoNames(targetDir, gitRoot);
+  const memSummary = extractRepoMemoryDecisions(resolveMemoryDecisionsPath(env), repoNames, 450);
+  const fdTokei = gitSafetyOk
+    ? collectFdAndTokeiSummary(targetDir, { pathDirs, env, timeoutMs: 1200, maxChars: 350 })
+    : { repoMap: '', languages: '' };
 
   const lines = [
     '[dev SessionStart — Repository Snapshot]',
@@ -769,6 +773,9 @@ function main() {
     `- Stacks: ${info.stacks.length ? info.stacks.join(' | ') : 'none detected at cwd (inspect subdirectories or repo root if monorepo)'}`,
     `- Verification commands: ${info.commands.length ? info.commands.join(' ; ') : 'none auto-detected at cwd'}`,
     `- Repo rules: ${rules.length ? rules.join(', ') : 'none found'}`,
+    ...(fdTokei.languages ? [`- Languages: ${fdTokei.languages}`] : []),
+    ...(fdTokei.repoMap ? [`- Repo map: ${fdTokei.repoMap}`] : []),
+    ...(memSummary ? [`- Memory decisions:\n${memSummary}`] : []),
   ];
   for (const note of info.notes) {
     lines.push(`- Note: ${note}`);

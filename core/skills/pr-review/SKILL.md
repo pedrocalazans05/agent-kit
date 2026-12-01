@@ -61,19 +61,17 @@ What the script automatically handles (strictly stateless & fast — **never** s
 ## 2. Expand Cross-File Context (Symbol-First & Batched)
 
 After inspecting the collector summary and `full_report_path`:
-1. **Diff-First reading & selective expansion (avoid keyhole loops):** Start from the collector's `-W` diff + `codebase-memory-mcp` (`get_code_snippet` / `trace_path`) or `C:\Users\Pedro\agent-kit\core\scripts\lsp-ctl.cmd snippet <file> <symbol>` (for unindexed repos or dirty files). Invoke `read_file` (in parallel 400–800 line batches guided by `file_outlines` / `lsp-ctl.cmd outline`, or full file if small) **only** when the hunk touches shared mutable state, external invariants, global middleware/config, or when proof requires full-module context.
+1. **Diff-First reading & selective expansion (avoid keyhole loops):** Start from the collector's `-W` diff + `codebase-memory-mcp` (`get_code_snippet` / `trace_path`) or `lsp-ctl snippet <file> <symbol>` (fallback `C:\Users\Pedro\agent-kit\bin\lsp-ctl.cmd` if PATH hasn't refreshed in an existing shell). Invoke `read_file` (in parallel 400–800 line batches guided by `file_outlines` / `lsp-ctl outline`, or full file if small) **only** when the hunk touches shared mutable state, external invariants, global middleware/config, or when proof requires full-module context.
 2. **Trace callers & types (Rigid Tool Boundaries):**
    - `codebase-memory-mcp` vs `lsp-ctl`: use `codebase-memory-mcp` for architecture & multi-hop impact on indexed repos; use `lsp-ctl` (`outline`, `hover`, `def`/`refs`—never `diag`) only for inferred types (`hover`), unindexed/dirty code, or strict type disambiguation.
    - `ast-grep` vs `opengrep` vs `rg`: use `opengrep` strictly for security SAST (`D:\Development\opengrep-rules` + dataflow/taint); `rg` for literal text, strings, configs, logs, and unique names; `ast-grep` only for multi-line calls, comment/string collision avoidance, or structural refactoring.
    ```powershell
-   $lsp = "C:\Users\Pedro\agent-kit\core\scripts\lsp-ctl.cmd"
-
    # Syntax-aware AST call-site lookup (multi-line calls / comment-safe; never deprecated sg)
    ast-grep run -l ts -p 'myChangedFn($$$ARGS)' .
 
-   # Semantic cross-file references / definition / inferred type (on-demand LSP daemon)
-   & $lsp refs path/to/file.rs:142 --symbol myChangedFn --limit 40
-   & $lsp hover path/to/file.rs:142 --symbol myChangedFn
+   # Semantic cross-file references / definition / inferred type (fallback: C:\Users\Pedro\agent-kit\bin\lsp-ctl.cmd)
+   lsp-ctl refs path/to/file.rs:142 --symbol myChangedFn --limit 40
+   lsp-ctl hover path/to/file.rs:142 --symbol myChangedFn
 
    # Fast literal/text lookup (strings, configs, logs, unique names)
    rg -n "myChangedSymbol" .

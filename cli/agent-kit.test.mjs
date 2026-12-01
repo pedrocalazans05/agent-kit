@@ -7,7 +7,14 @@ import { fileURLToPath } from 'node:url';
 import { installAntigravity } from './adapters/antigravity.mjs';
 import { installClaude } from './adapters/claude.mjs';
 import { installCodex } from './adapters/codex.mjs';
-import { parseCliArgs, runDoctor } from './agent-kit.mjs';
+import {
+  DOCTOR_TOOLS,
+  computeUserPathUpdate,
+  ensureBinInUserPath,
+  parseCliArgs,
+  parseRegQueryPathOutput,
+  runDoctor,
+} from './agent-kit.mjs';
 import { parseDotEnv, resolveRuntimeContext } from './lib/env.mjs';
 import { ensureDirLink, mergeTomlSections, syncManagedBlock, writeTextIfChanged } from './lib/fs-safe.mjs';
 
@@ -96,16 +103,34 @@ test('antigravity adapter merges mcp_config.json, isolates design.md, scopes ski
   assert.ok(designMd.includes('Bearer dummy-ctx7-key'));
   assert.ok(designMd.includes(JSON.stringify(path.join(home, '.agent-memory', 'memory-decisions.jsonl'))));
   assert.ok(!designMd.includes('.gemini\\config\\memory-decisions.jsonl'));
+  assert.ok(designMd.includes('hooks:\n  - ./hooks.json'));
+  assert.ok(designMd.includes('enabledTools: [search_nodes, open_nodes]'));
+  assert.ok(!designMd.includes('read_graph'));
+
+  const designHooksJson = JSON.parse(
+    fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'hooks.json'), 'utf8'),
+  );
+  assert.equal(
+    designHooksJson['design-session-snapshot'].SessionStart[0].command,
+    'node ./hooks/design_session_start.mjs',
+  );
+  assert.ok(
+    fs.existsSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'hooks', 'design_session_start.mjs')),
+  );
 
   const devMd = fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'dev.md'), 'utf8');
   assert.ok(devMd.includes('invoke_subagent'));
   assert.ok(devMd.includes('Tier 2 — Low Risk'));
   assert.ok(devMd.includes('Tier 3 — High Risk'));
+  assert.ok(devMd.includes('`dev` never spawns `reviewer` directly'));
+  assert.ok(devMd.includes('Handoff Packet'));
   assert.ok(!devMd.includes('Do not invoke an in-chat reviewer'));
   assert.equal(devMd.match(/Tier 1 — Trivial/g)?.length, 1);
   assert.equal(devMd.match(/Tier 2 — Low Risk/g)?.length, 1);
   assert.equal(devMd.match(/Tier 3 — High Risk/g)?.length, 1);
   assert.ok(devMd.includes('enabledTools: [trace_path, search_graph, get_code_snippet, detect_changes, get_architecture]'));
+  assert.ok(devMd.includes('enabledTools: [search_nodes, open_nodes]'));
+  assert.ok(!devMd.split('---')[1].includes('read_graph'));
 
   assert.ok(designMd.includes('skills:\n  - ./skills'));
   assert.ok(!designMd.includes('### 1. Figma'));
@@ -115,6 +140,8 @@ test('antigravity adapter merges mcp_config.json, isolates design.md, scopes ski
 
   const reviewerMd = fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents', 'reviewer.md'), 'utf8');
   assert.ok(reviewerMd.includes('enabledTools: [trace_path, search_graph, get_code_snippet, detect_changes, get_architecture]'));
+  assert.ok(reviewerMd.includes('enabledTools: [search_nodes, open_nodes]'));
+  assert.ok(!reviewerMd.split('---')[1].includes('read_graph'));
 
   // Plugin skills strictly scoped; ~/.agents/skills cleaned of agent-kit links while preserving user skills
   const devSkills = fs.readdirSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills')).sort();
@@ -123,15 +150,18 @@ test('antigravity adapter merges mcp_config.json, isolates design.md, scopes ski
   assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills', 'pr-review')), false);
   assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills', 'figma')), false);
   assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills', 'toolcraft')), false);
+  assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'skills', 'ui-audit')), false);
 
   const reviewerSkills = fs.readdirSync(path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents', 'skills')).sort();
   assert.deepEqual(reviewerSkills, ['pr-review']);
   assert.ok(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents', 'skills', 'pr-review', 'SKILL.md')));
+  assert.equal(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'reviewer', 'agents', 'skills', 'ui-audit')), false);
 
   const designSkills = fs.readdirSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'skills')).sort();
-  assert.deepEqual(designSkills, ['figma', 'toolcraft']);
+  assert.deepEqual(designSkills, ['figma', 'toolcraft', 'ui-audit']);
   assert.ok(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'skills', 'figma', 'SKILL.md')));
   assert.ok(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'skills', 'toolcraft', 'SKILL.md')));
+  assert.ok(fs.existsSync(path.join(geminiConfigDir, 'plugins', 'design', 'agents', 'skills', 'ui-audit', 'SKILL.md')));
 
   assert.equal(fs.existsSync(path.join(agentsSkillsDir, 'trivy')), false);
   assert.equal(fs.existsSync(path.join(agentsSkillsDir, 'beads')), false);
@@ -199,10 +229,17 @@ url = "https://old.example"
   assert.match(toml, /\[mcp_servers\.context7\][\s\S]*enabled = true/);
   assert.match(toml, /\[mcp_servers\.codebase-memory-mcp\][\s\S]*enabled = false[\s\S]*enabled_tools = \["get_architecture", "search_graph"\]/);
 
+  assert.match(toml, /\[mcp_servers\.memory-decisions\][\s\S]*enabled_tools = \["search_nodes", "open_nodes"\]/);
+  assert.ok(!toml.includes('read_graph'));
+
   const devToml = fs.readFileSync(path.join(codexDir, 'agents', 'dev.toml'), 'utf8');
   assert.ok(devToml.includes('enabled_tools = ["trace_path", "search_graph", "get_code_snippet", "detect_changes", "get_architecture"]'));
+  assert.ok(devToml.includes('enabled_tools = ["search_nodes", "open_nodes"]'));
+  assert.ok(!/enabled_tools\s*=[^\n]*read_graph/.test(devToml));
   const reviewerToml = fs.readFileSync(path.join(codexDir, 'agents', 'reviewer.toml'), 'utf8');
   assert.ok(reviewerToml.includes('enabled_tools = ["trace_path", "search_graph", "get_code_snippet", "detect_changes", "get_architecture"]'));
+  assert.ok(reviewerToml.includes('enabled_tools = ["search_nodes", "open_nodes"]'));
+  assert.ok(!/enabled_tools\s*=[^\n]*read_graph/.test(reviewerToml));
   const designToml = fs.readFileSync(path.join(codexDir, 'agents', 'design.toml'), 'utf8');
   assert.ok(!designToml.includes('codebase-memory-mcp'));
 
@@ -265,6 +302,7 @@ test('claude adapter preserves settings.json env and .claude.json metadata, link
   assert.ok(fs.existsSync(path.join(claudeDir, 'skills', 'beads', 'SKILL.md')));
   assert.ok(fs.existsSync(path.join(claudeDir, 'skills', 'figma', 'SKILL.md')));
   assert.ok(fs.existsSync(path.join(claudeDir, 'skills', 'toolcraft', 'SKILL.md')));
+  assert.ok(fs.existsSync(path.join(claudeDir, 'skills', 'ui-audit', 'SKILL.md')));
 
   const second = installClaude(ctx, { claudeDir, claudeJsonPath });
   assert.ok(second.results.every((r) => r.status === 'unchanged'));
@@ -308,6 +346,90 @@ test('syncManagedBlock throws on corrupted single marker and parseCliArgs parses
   const ctx = resolveRuntimeContext({ repoRoot: REPO_ROOT, homeDir: os.tmpdir(), env: process.env, dotEnv: {} });
   const doc = runDoctor(ctx, { bootstrap: false });
   assert.equal(doc.missingRequired.length, 0);
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'core', 'templates', 'mcp.manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.memoryDecisions.subagentEnabledTools, ['search_nodes', 'open_nodes']);
+
+  const doctorNames = new Set(DOCTOR_TOOLS.map((t) => t.name));
+  assert.ok(doctorNames.has('tokei'));
+  assert.ok(doctorNames.has('biome'));
+  assert.ok(doctorNames.has('oxlint'));
+
+  const memGcParsed = parseCliArgs(['memory-gc', '--apply', '--file', 'C:\\mem.jsonl']);
+  assert.equal(memGcParsed.command, 'memory-gc');
+  assert.equal(memGcParsed.flags.apply, true);
+  assert.equal(memGcParsed.flags.file, 'C:\\mem.jsonl');
+});
+
+test('Windows User PATH registration helper is idempotent, respects dry-run, and uses mock reg runner without touching HKCU', () => {
+  const regQueryOut = '\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    C:\\Tools;%USERPROFILE%\\.dotnet\\tools\r\n';
+  const parsed = parseRegQueryPathOutput(regQueryOut);
+  assert.equal(parsed.type, 'REG_EXPAND_SZ');
+  assert.equal(parsed.value, 'C:\\Tools;%USERPROFILE%\\.dotnet\\tools');
+
+  const added = computeUserPathUpdate(parsed.value, 'C:\\Users\\Pedro\\agent-kit\\bin');
+  assert.equal(added.changed, true);
+  assert.equal(added.nextPath, 'C:\\Tools;%USERPROFILE%\\.dotnet\\tools;C:\\Users\\Pedro\\agent-kit\\bin');
+
+  const already = computeUserPathUpdate(added.nextPath, 'c:\\users\\pedro\\agent-kit\\bin\\');
+  assert.equal(already.changed, false);
+
+  const calls = [];
+  const mockReg = (args) => {
+    calls.push(args);
+    if (args[0] === 'query') return { status: 0, stdout: regQueryOut, stderr: '' };
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const ctx = { repoRoot: REPO_ROOT, homeDir: os.tmpdir() };
+
+  const dry = ensureBinInUserPath(ctx, { dryRun: true, apply: true, regRunner: mockReg, platform: 'win32' });
+  assert.equal(dry.status, 'would-add');
+  assert.equal(calls.length, 1);
+
+  const applied = ensureBinInUserPath(ctx, { dryRun: false, apply: true, regRunner: mockReg, platform: 'win32' });
+  assert.equal(applied.status, 'updated');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2][0], 'add');
+  assert.ok(calls[2].includes('REG_EXPAND_SZ'));
+
+  // Fail-closed when reg query errors, exits with unexpected status, or returns unparseable stdout
+  const failError = ensureBinInUserPath(ctx, {
+    dryRun: false,
+    apply: true,
+    regRunner: () => ({ status: null, error: new Error('ETIMEDOUT'), stdout: '', stderr: '' }),
+    platform: 'win32',
+  });
+  assert.equal(failError.status, 'skipped');
+
+  let addCalledOnBadFmt = false;
+  const failFormat = ensureBinInUserPath(ctx, {
+    dryRun: false,
+    apply: true,
+    regRunner: (args) => {
+      if (args[0] === 'add') addCalledOnBadFmt = true;
+      return { status: 0, stdout: 'UNEXPECTED OUTPUT', stderr: '' };
+    },
+    platform: 'win32',
+  });
+  assert.equal(failFormat.status, 'skipped');
+  assert.equal(addCalledOnBadFmt, false);
+
+  // When Path is missing (status 1) and HKCU\Environment is readable (status 0), safely initialize Path
+  const initCalls = [];
+  const initRes = ensureBinInUserPath(ctx, {
+    dryRun: false,
+    apply: true,
+    regRunner: (args) => {
+      initCalls.push(args);
+      if (args[0] === 'query' && args.includes('/v')) return { status: 1, stdout: '', stderr: 'not found' };
+      if (args[0] === 'query') return { status: 0, stdout: 'HKEY_CURRENT_USER\\Environment\n', stderr: '' };
+      return { status: 0, stdout: '', stderr: '' };
+    },
+    platform: 'win32',
+  });
+  assert.equal(initRes.status, 'updated');
+  assert.equal(initCalls.length, 3);
+  assert.equal(initCalls[2][0], 'add');
 });
 
 test('ensureDirLink does not clobber source when target parent is already linked to source parent', async () => {

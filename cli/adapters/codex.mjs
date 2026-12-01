@@ -48,7 +48,7 @@ function renderCodexAgentToml(ctx, name) {
       `command = ${tomlString(ctx.npxCmd)}`,
       'args = ["-y", "@modelcontextprotocol/server-memory"]',
       `env = { MEMORY_FILE_PATH = ${tomlString(ctx.memoryDecisionsPath)} }`,
-      'enabled_tools = ["read_graph", "search_nodes", "open_nodes"]',
+      'enabled_tools = ["search_nodes", "open_nodes"]',
     );
   }
 
@@ -72,7 +72,7 @@ function buildCodexTomlSections(ctx) {
       render: (enabled) => [
         '[mcp_servers.memory-decisions]',
         `enabled = ${enabled}`,
-        'enabled_tools = ["read_graph", "search_nodes", "open_nodes"]',
+        'enabled_tools = ["search_nodes", "open_nodes"]',
         `command = ${tomlString(ctx.npxCmd)}`,
         'args = ["-y", "@modelcontextprotocol/server-memory"]',
         `env = { MEMORY_FILE_PATH = ${tomlString(ctx.memoryDecisionsPath)} }`,

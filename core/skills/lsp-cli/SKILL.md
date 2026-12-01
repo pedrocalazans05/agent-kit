@@ -10,7 +10,7 @@ description: >-
 
 # Polyglot Outline & Background-Daemon LSP CLI (`lsp-ctl`)
 
-`lsp-ctl.cmd` (`C:\Users\Pedro\agent-kit\core\scripts\lsp-ctl.cmd`) combines two complementary layers:
+`lsp-ctl` (`bin/lsp-ctl.cmd`, fallback `C:\Users\Pedro\agent-kit\bin\lsp-ctl.cmd` if PATH hasn't refreshed in an existing shell) combines two complementary layers:
 1. **Stateless Fast Outline & Snippet (`ctags`, `< 50ms`, zero daemon):** Maps every function, struct, class, trait, impl, and method with line ranges (`outline`) and extracts targeted symbol bodies with numbered lines (`snippet`) across 100+ languages.
 2. **On-Demand Semantic LSP Daemon (background, 20m idle auto-shutdown):** Restricted to `hover` and `def`/`refs` for inferred types, unindexed/dirty code, or strict type disambiguation using native language servers. Delegate all diagnostics to native compilers/typecheckers (`tsc --noEmit`, `cargo check`, `pyright`, `ruff`, `go vet`, `dotnet build`)—never use `diag`.
 
@@ -20,27 +20,27 @@ description: >-
 ## 1. Command Reference
 
 ```powershell
-$lsp = "C:\Users\Pedro\agent-kit\core\scripts\lsp-ctl.cmd"
+# Invoke directly via PATH (`lsp-ctl`) or fallback `C:\Users\Pedro\agent-kit\bin\lsp-ctl.cmd`
 
 # 1) Instant symbol outline (uses Universal Ctags, <50ms, NO daemon)
-& $lsp outline path/to/large_file.rs --limit 120
+lsp-ctl outline path/to/large_file.rs --limit 120
 
 # 1b) Instant symbol body snippet (uses Universal Ctags, <50ms, NO daemon)
-& $lsp snippet path/to/large_file.rs MyStruct.my_method --context 2 --max-lines 160
+lsp-ctl snippet path/to/large_file.rs MyStruct.my_method --context 2 --max-lines 160
 
 # 2) Jump to definition (column optional; pass --symbol to pinpoint on the line)
-& $lsp def path/to/file.rs:142 --symbol create_pso
+lsp-ctl def path/to/file.rs:142 --symbol create_pso
 
 # 3) Semantic references across the workspace (no comment/name-collision noise)
-& $lsp refs path/to/file.rs:142 --symbol create_pso --limit 40
+lsp-ctl refs path/to/file.rs:142 --symbol create_pso --limit 40
 
 # 4) Inferred type signature & docs
-& $lsp hover path/to/file.rs:142 --symbol create_pso
+lsp-ctl hover path/to/file.rs:142 --symbol create_pso
 
 # 5) Manage background daemons (auto-stops after 20 min idle by default)
-& $lsp status
-& $lsp stop --workspace .
-& $lsp stop --all
+lsp-ctl status
+lsp-ctl stop --workspace .
+lsp-ctl stop --all
 ```
 
 Add `--json` to any query command for machine-readable output.

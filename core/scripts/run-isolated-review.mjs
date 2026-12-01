@@ -70,7 +70,7 @@ function validateServers(exe, flags, cwd, memoryRuntime) {
       allowed = t.type === 'stdio' && equalPath(t.command,path.join(process.env.ProgramFiles,'nodejs/npx.cmd')) &&
         same(t.args,['-y','@modelcontextprotocol/server-memory']) && !t.env_vars?.length && equalPath(t.cwd,memoryRuntime) &&
         same(Object.keys(t.env || {}),['MEMORY_FILE_PATH']) && equalPath(t.env.MEMORY_FILE_PATH,path.join(os.homedir(),'.agent-memory/memory-decisions.jsonl')) &&
-        same([...(details.enabled_tools || [])].sort(),['open_nodes','read_graph','search_nodes']);
+        same([...(details.enabled_tools || [])].sort(),['open_nodes','search_nodes']);
     }
     check(allowed, 'MCP ativo fora da configuração de consulta permitida; revisão bloqueada.');
   }
