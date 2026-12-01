@@ -17,7 +17,7 @@ node cli/agent-kit.mjs doctor --bootstrap
 ## CLI Commands
 
 - `node cli/agent-kit.mjs install [--harness antigravity,codex,claude | --all] [--dry-run] [--no-backup]`
-  - Idempotently installs rules, skills, subagents (`dev`, `reviewer`, `design`), hooks, and MCP configurations.
+  - Idempotently installs rules, skills, subagents (`dev`, `reviewer`), hooks, and MCP configurations.
   - Creates timestamped `.bak` backups before modifying any existing non-symlinked target file.
   - Preserves user settings (e.g. Claude `settings.json` `env`, Codex `model` / `marketplaces` / `[desktop]` / `[windows]` / `[hooks.state]`, Antigravity `config.json`).
 - `node cli/agent-kit.mjs update [--harness ...] [--skip-pull] [--dry-run] [--no-backup]`

@@ -12,9 +12,54 @@ export function ensureDir(dirPath, { dryRun = false } = {}) {
   }
 }
 
-function lstatSafe(targetPath) {
+export function lstatSafe(targetPath) {
   try {
     return fs.lstatSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+export function isPathInsideOrEqual(baseDir, candidatePath) {
+  const normBase = path.resolve(baseDir).replace(/^\\\\\?\\/, '').toLowerCase();
+  const normCandidate = path.resolve(candidatePath).replace(/^\\\\\?\\/, '').toLowerCase();
+  return normCandidate === normBase || normCandidate.startsWith(normBase + path.sep);
+}
+
+export function readLinkTargetResolved(linkPath) {
+  const rawTarget = fs.readlinkSync(linkPath).replace(/^\\\\\?\\/, '');
+  return path.resolve(path.dirname(linkPath), rawTarget);
+}
+
+/**
+ * Safely remove a file, directory, or symbolic link/junction if it exists.
+ */
+export function removePathIfExists(targetPath, { dryRun = false } = {}) {
+  const stat = lstatSafe(targetPath);
+  if (!stat) return null;
+  if (!dryRun) {
+    if (stat.isSymbolicLink()) {
+      fs.unlinkSync(targetPath);
+    } else if (stat.isDirectory()) {
+      fs.rmSync(targetPath, { recursive: true, force: true });
+    } else {
+      fs.unlinkSync(targetPath);
+    }
+  }
+  return { path: targetPath, status: 'removed', backupPath: null };
+}
+
+/**
+ * Remove a symbolic link/junction only if its target resolves inside `ownedParentDir`.
+ */
+export function removeOwnedLink(linkPath, ownedParentDir, { dryRun = false } = {}) {
+  const stat = lstatSafe(linkPath);
+  if (!stat || !stat.isSymbolicLink()) return null;
+  try {
+    const target = readLinkTargetResolved(linkPath);
+    if (!isPathInsideOrEqual(ownedParentDir, target)) return null;
+    if (!dryRun) fs.unlinkSync(linkPath);
+    return { path: linkPath, status: 'removed', backupPath: null };
   } catch {
     return null;
   }
@@ -204,7 +249,7 @@ export function syncManagedBlock(
  * Parse a TOML document into ordered sections, preserving all unknown sections, comments, and formatting.
  * Handles multi-line triple-quoted strings so `[brackets]` inside strings are not treated as headers.
  */
-export function mergeTomlSections(existingToml, desiredSections) {
+export function mergeTomlSections(existingToml, desiredSections, { removeSections = [] } = {}) {
   const lines = existingToml.length > 0 ? existingToml.replace(/\r\n/g, '\n').split('\n') : [];
   const sections = [];
   let current = { name: null, lines: [] };
@@ -240,6 +285,10 @@ export function mergeTomlSections(existingToml, desiredSections) {
   }
   sections.push(current);
 
+  const removeSet = new Set(removeSections);
+  const shouldRemove = (name) =>
+    Boolean(name) && (removeSet.has(name) || removeSections.some((prefix) => name.startsWith(`${prefix}.`)));
+
   const seen = new Set();
   const outputSections = [];
 
@@ -255,6 +304,8 @@ export function mergeTomlSections(existingToml, desiredSections) {
         rendered.push('');
       }
       outputSections.push(rendered);
+    } else if (shouldRemove(sec.name)) {
+      continue;
     } else {
       outputSections.push(sec.lines);
     }
@@ -263,9 +314,10 @@ export function mergeTomlSections(existingToml, desiredSections) {
   for (const [name, spec] of Object.entries(desiredSections)) {
     if (seen.has(name)) continue;
     const rendered = spec.render(spec.defaultEnabled).trimEnd().split('\n');
+    const hasContent = outputSections.some((s) => s.some((l) => l.length > 0));
     const lastSec = outputSections[outputSections.length - 1];
     const lastEndedBlank = lastSec && lastSec.length > 0 && lastSec[lastSec.length - 1].trim() === '';
-    outputSections.push(lastEndedBlank ? rendered : ['', ...rendered]);
+    outputSections.push(!hasContent || lastEndedBlank ? rendered : ['', ...rendered]);
   }
 
   const joined = outputSections

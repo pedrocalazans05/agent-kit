@@ -1,7 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ensureDirLink, syncManagedBlock, writeJsonMerged, writeTextIfChanged } from '../lib/fs-safe.mjs';
+import {
+  ensureDirLink,
+  removeOwnedLink,
+  removePathIfExists,
+  syncManagedBlock,
+  writeJsonMerged,
+  writeTextIfChanged,
+} from '../lib/fs-safe.mjs';
 import { readAgentBody, renderCombinedRules, yamlDoubleQuoted } from '../lib/render.mjs';
+
+const LEGACY_DESIGN_SKILLS = ['figma', 'toolcraft', 'ui-audit'];
 
 const CLAUDE_AGENT_META = {
   dev: {
@@ -13,14 +22,13 @@ const CLAUDE_AGENT_META = {
     tools: ['Read', 'Bash', 'Glob', 'Grep', 'WebSearch', 'Skill'],
     disallowedTools: ['Edit', 'Write'],
   },
-  design: {
-    description: 'Specialist subagent for UI/UX design, design systems, visual hierarchy, accessibility (WCAG), responsive styling, and front-end UI engineering.',
-    tools: ['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', 'WebSearch', 'Skill'],
-  },
 };
 
 function renderClaudeAgentMd(ctx, name) {
   const meta = CLAUDE_AGENT_META[name];
+  if (!meta) {
+    throw new Error(`Unknown Claude agent: ${name}`);
+  }
   const lines = [
     '---',
     `name: ${name}`,
@@ -71,8 +79,12 @@ export function installClaude(ctx, opts = {}) {
     ),
   );
 
-  // 2. Link core/skills/* -> ~/.claude/skills/*
+  // 2. Link core/skills/* -> ~/.claude/skills/* and clean up legacy design-only skill links
   const skillsSrcDir = path.join(ctx.repoRoot, 'core', 'skills');
+  for (const legacySkill of LEGACY_DESIGN_SKILLS) {
+    const removed = removeOwnedLink(path.join(claudeDir, 'skills', legacySkill), skillsSrcDir, opts);
+    if (removed) results.push(removed);
+  }
   const skillNames = fs
     .readdirSync(skillsSrcDir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
@@ -82,8 +94,11 @@ export function installClaude(ctx, opts = {}) {
     results.push(ensureDirLink(path.join(skillsSrcDir, skill), path.join(claudeDir, 'skills', skill), opts));
   }
 
-  // 3. Render ~/.claude/agents/{dev,reviewer,design}.md
-  for (const name of ['dev', 'reviewer', 'design']) {
+  // 3. Remove legacy ~/.claude/agents/design.md if present, then render {dev,reviewer}.md
+  const removedDesignAgent = removePathIfExists(path.join(claudeDir, 'agents', 'design.md'), opts);
+  if (removedDesignAgent) results.push(removedDesignAgent);
+
+  for (const name of ['dev', 'reviewer']) {
     results.push(writeTextIfChanged(path.join(claudeDir, 'agents', `${name}.md`), renderClaudeAgentMd(ctx, name), opts));
   }
 

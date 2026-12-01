@@ -22,7 +22,7 @@
     "memory-decisions": {
       "transport": "stdio",
       "package": "@modelcontextprotocol/server-memory",
-      "roles": ["main", "dev", "reviewer", "design"],
+      "roles": ["main", "dev", "reviewer"],
       "mainAccess": "read-write",
       "subagentAccess": "read-only",
       "codexDefaultEnabled": false
@@ -31,14 +31,7 @@
       "transport": "http",
       "url": "https://mcp.context7.com/mcp",
       "envVar": "CONTEXT7_API_KEY",
-      "roles": ["dev", "reviewer", "design"],
-      "codexDefaultEnabled": false
-    },
-    "shadcn": {
-      "transport": "stdio",
-      "package": "shadcn@latest",
-      "args": ["mcp"],
-      "roles": ["design"],
+      "roles": ["dev", "reviewer"],
       "codexDefaultEnabled": false
     }
   }

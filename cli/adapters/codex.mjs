@@ -1,15 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { mergeTomlSections, syncManagedBlock, writeJsonMerged, writeTextIfChanged } from '../lib/fs-safe.mjs';
-import { readAgentBody, renderCombinedRules, tomlString, tomlStringArray } from '../lib/render.mjs';
+import { mergeTomlSections, removePathIfExists, syncManagedBlock, writeJsonMerged, writeTextIfChanged } from '../lib/fs-safe.mjs';
+import { readAgentBody, renderCombinedRules, tomlString } from '../lib/render.mjs';
 
 const AGENT_DESCRIPTIONS = {
   dev: 'Specialist subagent for software development, computer science, algorithms, architecture, security auditing (Trivy + Opengrep), structural refactoring (ast-grep), performance benchmarking (hyperfine + k6), PostgreSQL analysis (psql), and debugging, with an exclusive Context7 MCP for up-to-date code and documentation lookup.',
   reviewer: 'Dedicated read-only adversarial code reviewer subagent using a deterministic multi-stage harness (Opengrep SAST, Trivy secrets/SCA/IaC, ast-grep/rg cross-file caller analysis, Git/gh diff inspection, and exclusive Context7 MCP) with a strict false-positive verification gate.',
-  design: 'Specialist subagent for UI/UX design, design systems, visual hierarchy, accessibility (WCAG), responsive styling, micro-interactions, and front-end UI engineering, equipped with Figma (via Marketplace plugin), shadcn MCP, Context7 MCP, Toolcraft workflows, and image generation.',
 };
 
 function renderCodexAgentToml(ctx, name) {
+  if (!Object.prototype.hasOwnProperty.call(AGENT_DESCRIPTIONS, name)) {
+    throw new Error(`Unknown Codex agent: ${name}`);
+  }
   const body = readAgentBody(ctx, name).trimEnd();
   const lines = [
     `name = ${tomlString(name)}`,
@@ -26,31 +28,18 @@ function renderCodexAgentToml(ctx, name) {
     '[mcp_servers.context7]',
     'url = "https://mcp.context7.com/mcp"',
     'enabled = true',
+    '',
+    '[mcp_servers.codebase-memory-mcp]',
+    `command = ${tomlString(ctx.codebaseMemoryBin)}`,
+    'args = ["--tool-profile=analysis"]',
+    'enabled_tools = ["trace_path", "search_graph", "get_code_snippet", "detect_changes", "get_architecture"]',
+    '',
+    '[mcp_servers.memory-decisions]',
+    `command = ${tomlString(ctx.npxCmd)}`,
+    'args = ["-y", "@modelcontextprotocol/server-memory"]',
+    `env = { MEMORY_FILE_PATH = ${tomlString(ctx.memoryDecisionsPath)} }`,
+    'enabled_tools = ["search_nodes", "open_nodes"]',
   );
-
-  if (name === 'design') {
-    lines.push(
-      '',
-      '[mcp_servers.shadcn]',
-      `command = ${tomlString(ctx.npxCmd)}`,
-      'args = ["-y", "shadcn@latest", "mcp"]',
-      'enabled = true',
-    );
-  } else {
-    lines.push(
-      '',
-      '[mcp_servers.codebase-memory-mcp]',
-      `command = ${tomlString(ctx.codebaseMemoryBin)}`,
-      'args = ["--tool-profile=analysis"]',
-      'enabled_tools = ["trace_path", "search_graph", "get_code_snippet", "detect_changes", "get_architecture"]',
-      '',
-      '[mcp_servers.memory-decisions]',
-      `command = ${tomlString(ctx.npxCmd)}`,
-      'args = ["-y", "@modelcontextprotocol/server-memory"]',
-      `env = { MEMORY_FILE_PATH = ${tomlString(ctx.memoryDecisionsPath)} }`,
-      'enabled_tools = ["search_nodes", "open_nodes"]',
-    );
-  }
 
   return lines.join('\n') + '\n';
 }
@@ -87,15 +76,6 @@ function buildCodexTomlSections(ctx) {
         `enabled = ${enabled}`,
       ].join('\n'),
     },
-    'mcp_servers.shadcn': {
-      defaultEnabled: false,
-      render: (enabled) => [
-        '[mcp_servers.shadcn]',
-        `command = ${tomlString(ctx.npxCmd)}`,
-        `args = ${tomlStringArray(['-y', 'shadcn@latest', 'mcp'])}`,
-        `enabled = ${enabled}`,
-      ].join('\n'),
-    },
   };
 }
 
@@ -109,10 +89,12 @@ export function installCodex(ctx, opts = {}) {
   const results = [];
   const warnings = [];
 
-  // 1. Merge ~/.codex/config.toml preserving user settings and existing enabled flags
+  // 1. Merge ~/.codex/config.toml preserving user settings and existing enabled flags, and stripping legacy mcp_servers.shadcn
   const configTomlPath = path.join(codexDir, 'config.toml');
   const existingToml = fs.existsSync(configTomlPath) ? fs.readFileSync(configTomlPath, 'utf8') : '';
-  const mergedToml = mergeTomlSections(existingToml, buildCodexTomlSections(ctx));
+  const mergedToml = mergeTomlSections(existingToml, buildCodexTomlSections(ctx), {
+    removeSections: ['mcp_servers.shadcn'],
+  });
   results.push(writeTextIfChanged(configTomlPath, mergedToml, opts));
 
   // 2. Merge ~/.codex/hooks.json
@@ -133,12 +115,21 @@ export function installCodex(ctx, opts = {}) {
     ),
   );
 
-  // 3. Render ~/.codex/agents/{dev,reviewer,design}.toml
-  for (const name of ['dev', 'reviewer', 'design']) {
+  // 3. Clean up legacy `design` files if present
+  for (const legacyPath of [
+    path.join(codexDir, 'agents', 'design.toml'),
+    path.join(codexDir, 'design.config.toml'),
+  ]) {
+    const removed = removePathIfExists(legacyPath, opts);
+    if (removed) results.push(removed);
+  }
+
+  // 4. Render ~/.codex/agents/{dev,reviewer}.toml
+  for (const name of ['dev', 'reviewer']) {
     results.push(writeTextIfChanged(path.join(codexDir, 'agents', `${name}.toml`), renderCodexAgentToml(ctx, name), opts));
   }
 
-  // 4. Sync ~/.codex/AGENTS.md with managed markers
+  // 5. Sync ~/.codex/AGENTS.md with managed markers
   const agentsMdPath = path.join(codexDir, 'AGENTS.md');
   const existingAgentsMd = fs.existsSync(agentsMdPath) ? fs.readFileSync(agentsMdPath, 'utf8') : '';
   const nextAgentsMd = syncManagedBlock(existingAgentsMd, renderCombinedRules(ctx));
