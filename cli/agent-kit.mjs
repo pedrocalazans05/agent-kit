@@ -84,17 +84,75 @@ export function parseCliArgs(argv) {
   return { command, flags };
 }
 
-function resolveHarnesses(flags) {
-  if (flags.all || flags.harnesses.length === 0) return [...VALID_HARNESSES];
-  const invalid = flags.harnesses.filter((h) => !VALID_HARNESSES.includes(h));
-  if (invalid.length > 0) {
-    throw new Error(`Invalid harness(es): ${invalid.join(', ')}. Valid: ${VALID_HARNESSES.join(', ')}`);
+export function detectInstalledHarnesses(ctx, { envPath } = {}) {
+  let searchPath = '';
+  if (envPath !== undefined) {
+    searchPath = envPath;
+  } else {
+    const basePath = ctx.env?.PATH ?? ctx.env?.Path ?? '';
+    const npmBinDir = process.platform === 'win32' && ctx.env?.APPDATA
+      ? path.join(ctx.env.APPDATA, 'npm')
+      : '';
+    searchPath = npmBinDir && !basePath.toLowerCase().includes(npmBinDir.toLowerCase())
+      ? (basePath ? `${basePath}${path.delimiter}${npmBinDir}` : npmBinDir)
+      : basePath;
   }
-  return [...new Set(flags.harnesses)];
+
+  const antigravityDir = path.join(ctx.homeDir, '.gemini');
+  const antigravityPath =
+    (fs.existsSync(antigravityDir) ? antigravityDir : null) ||
+    findExecutableInPath('agy', searchPath) ||
+    findExecutableInPath('antigravity', searchPath);
+
+  const codexDir = path.join(ctx.homeDir, '.codex');
+  const codexPath =
+    (fs.existsSync(codexDir) ? codexDir : null) ||
+    findExecutableInPath('codex', searchPath);
+
+  const claudeDir = path.join(ctx.homeDir, '.claude');
+  const claudeJson = path.join(ctx.homeDir, '.claude.json');
+  const claudePath =
+    (fs.existsSync(claudeDir) ? claudeDir : null) ||
+    (fs.existsSync(claudeJson) ? claudeJson : null) ||
+    findExecutableInPath('claude', searchPath);
+
+  return [
+    { name: 'antigravity', installed: Boolean(antigravityPath), path: antigravityPath },
+    { name: 'codex', installed: Boolean(codexPath), path: codexPath },
+    { name: 'claude', installed: Boolean(claudePath), path: claudePath },
+  ];
+}
+
+export function resolveHarnesses(flags, ctx) {
+  if (flags.harnesses.length > 0) {
+    const invalid = flags.harnesses.filter((h) => !VALID_HARNESSES.includes(h));
+    if (invalid.length > 0) {
+      throw new Error(`Invalid harness(es): ${invalid.join(', ')}. Valid: ${VALID_HARNESSES.join(', ')}`);
+    }
+    return [...new Set(flags.harnesses)];
+  }
+
+  if (flags.all) {
+    return [...VALID_HARNESSES];
+  }
+
+  const detected = detectInstalledHarnesses(ctx);
+  const installed = detected.filter((h) => h.installed).map((h) => h.name);
+  const skipped = detected.filter((h) => !h.installed).map((h) => h.name);
+
+  if (installed.length === 0) {
+    throw new Error(
+      `No installed harnesses detected in ${ctx.homeDir} or PATH. Pass --all to install all (${VALID_HARNESSES.join(', ')}), or --harness <${VALID_HARNESSES.join('|')}> to target specific harnesses.`,
+    );
+  }
+
+  const skippedNote = skipped.length > 0 ? ` (skipped not installed: ${skipped.join(', ')})` : '';
+  console.log(`Auto-detected harnesses: ${installed.join(', ')}${skippedNote}`);
+  return installed;
 }
 
 export function runInstall(ctx, flags) {
-  const harnesses = resolveHarnesses(flags);
+  const harnesses = resolveHarnesses(flags, ctx);
   const timestamp = formatBackupTimestamp();
   const opts = { dryRun: flags.dryRun, noBackup: flags.noBackup, timestamp };
 
@@ -235,6 +293,11 @@ export function runDoctor(ctx, flags) {
     { name: 'agent-kit bin PATH', required: false, ok: binInUserPath, path: binDir },
   ];
 
+  const harnessChecks = detectInstalledHarnesses(ctx, { envPath: doctorSearchPath }).map((h) => ({
+    ...h,
+    ok: h.installed,
+  }));
+
   const missingRequired = checks.filter((c) => c.required && !c.ok);
   const missingOptional = checks.filter((c) => !c.required && !c.ok);
 
@@ -259,7 +322,7 @@ export function runDoctor(ctx, flags) {
     });
   }
 
-  return { checks, envChecks, missingRequired, missingOptional, pathResult };
+  return { checks, envChecks, harnessChecks, missingRequired, missingOptional, pathResult };
 }
 
 function printInstallReports(reports, dryRun) {
@@ -292,6 +355,11 @@ function printDoctorReport(doc, flags) {
   for (const e of doc.envChecks) {
     const tag = e.ok ? 'OK  ' : 'MISS';
     console.log(`  [${tag}] ${e.name.padEnd(20)} ${e.path || (e.ok ? 'configured' : 'not set')}`);
+  }
+  console.log('\nHarnesses:');
+  for (const h of doc.harnessChecks) {
+    const tag = h.ok ? 'OK  ' : 'MISS';
+    console.log(`  [${tag}] ${h.name.padEnd(20)} ${h.path || '(not installed)'}`);
   }
 
   if (flags.bootstrap) {
@@ -330,6 +398,12 @@ Usage:
   agent-kit update    [--harness antigravity,codex,claude | --all] [--skip-pull] [--path] [--dry-run] [--no-backup]
   agent-kit doctor    [--bootstrap] [--path] [--apply] [--dry-run]
   agent-kit memory-gc [--apply] [--file <path>]
+
+Notes:
+  install/update auto-detects installed harnesses by default (via ~/.gemini,
+  ~/.codex, ~/.claude/.claude.json, or CLI binaries in PATH).
+  Use --all to force all 3 harnesses (e.g. on a fresh PC), or --harness <list>
+  to target specific ones.
 `);
 }
 

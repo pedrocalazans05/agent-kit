@@ -8,12 +8,15 @@ import { installAntigravity } from './adapters/antigravity.mjs';
 import { installClaude } from './adapters/claude.mjs';
 import { installCodex } from './adapters/codex.mjs';
 import {
-  DOCTOR_TOOLS,
   computeUserPathUpdate,
+  DOCTOR_TOOLS,
+  detectInstalledHarnesses,
   ensureBinInUserPath,
   parseCliArgs,
   parseRegQueryPathOutput,
+  resolveHarnesses,
   runDoctor,
+  runInstall,
 } from './agent-kit.mjs';
 import { parseDotEnv, resolveRuntimeContext } from './lib/env.mjs';
 import { ensureDirLink, mergeTomlSections, syncManagedBlock, writeTextIfChanged } from './lib/fs-safe.mjs';
@@ -563,4 +566,128 @@ test('ensureDirLink does not clobber source when target parent is already linked
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('detectInstalledHarnesses detects only harnesses present in homeDir or envPath', (t) => {
+  const home = makeTempHome(t);
+  const binDir = path.join(home, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const ctx = resolveRuntimeContext({ repoRoot: REPO_ROOT, homeDir: home, env: {}, dotEnv: {} });
+
+  // Empty home and empty PATH -> none installed
+  const none = detectInstalledHarnesses(ctx, { envPath: '' });
+  assert.deepEqual(
+    none.map((h) => ({ name: h.name, installed: h.installed })),
+    [
+      { name: 'antigravity', installed: false },
+      { name: 'codex', installed: false },
+      { name: 'claude', installed: false },
+    ],
+  );
+
+  // Only ~/.gemini present
+  fs.mkdirSync(path.join(home, '.gemini'), { recursive: true });
+  const onlyAntigravity = detectInstalledHarnesses(ctx, { envPath: '' });
+  assert.equal(onlyAntigravity.find((h) => h.name === 'antigravity')?.installed, true);
+  assert.equal(onlyAntigravity.find((h) => h.name === 'antigravity')?.path, path.join(home, '.gemini'));
+  assert.equal(onlyAntigravity.find((h) => h.name === 'codex')?.installed, false);
+  assert.equal(onlyAntigravity.find((h) => h.name === 'claude')?.installed, false);
+
+  // ~/.claude.json present without ~/.claude dir + codex executable in envPath
+  fs.writeFileSync(path.join(home, '.claude.json'), '{}', 'utf8');
+  const codexExe = path.join(binDir, process.platform === 'win32' ? 'codex.cmd' : 'codex');
+  fs.writeFileSync(codexExe, '@echo off\n', 'utf8');
+  const withBinAndClaudeJson = detectInstalledHarnesses(ctx, { envPath: binDir });
+  assert.equal(withBinAndClaudeJson.find((h) => h.name === 'antigravity')?.installed, true);
+  assert.equal(withBinAndClaudeJson.find((h) => h.name === 'codex')?.installed, true);
+  assert.equal(withBinAndClaudeJson.find((h) => h.name === 'codex')?.path, codexExe);
+  assert.equal(withBinAndClaudeJson.find((h) => h.name === 'claude')?.installed, true);
+  assert.equal(withBinAndClaudeJson.find((h) => h.name === 'claude')?.path, path.join(home, '.claude.json'));
+
+  // agy executable in envPath detects antigravity even without ~/.gemini
+  const freshHome = makeTempHome(t);
+  const agyBin = path.join(freshHome, 'bin');
+  fs.mkdirSync(agyBin, { recursive: true });
+  const agyExe = path.join(agyBin, process.platform === 'win32' ? 'agy.cmd' : 'agy');
+  fs.writeFileSync(agyExe, '@echo off\n', 'utf8');
+  const freshCtx = resolveRuntimeContext({ repoRoot: REPO_ROOT, homeDir: freshHome, env: {}, dotEnv: {} });
+  const byAgy = detectInstalledHarnesses(freshCtx, { envPath: agyBin });
+  assert.equal(byAgy.find((h) => h.name === 'antigravity')?.installed, true);
+  assert.equal(byAgy.find((h) => h.name === 'antigravity')?.path, agyExe);
+  assert.equal(byAgy.find((h) => h.name === 'codex')?.installed, false);
+  assert.equal(byAgy.find((h) => h.name === 'claude')?.installed, false);
+});
+
+test('resolveHarnesses and runInstall auto-detect installed harnesses by default, respect --all/--harness, and throw when none detected', (t) => {
+  const emptyHome = makeTempHome(t);
+  const emptyCtx = resolveRuntimeContext({
+    repoRoot: REPO_ROOT,
+    homeDir: emptyHome,
+    env: {},
+    dotEnv: { CONTEXT7_API_KEY: 'dummy-ctx7-key' },
+  });
+
+  assert.throws(
+    () => resolveHarnesses({ harnesses: [], all: false }, emptyCtx),
+    /--all[\s\S]*--harness/,
+  );
+  assert.throws(
+    () => runInstall(emptyCtx, { harnesses: [], all: false, dryRun: false, noBackup: true }),
+    /--all[\s\S]*--harness/,
+  );
+
+  // Explicit --harness works even when nothing is pre-installed
+  assert.deepEqual(resolveHarnesses({ harnesses: ['claude'], all: false }, emptyCtx), ['claude']);
+  assert.throws(() => resolveHarnesses({ harnesses: ['unknown'], all: false }, emptyCtx), /Invalid harness/);
+
+  // Only ~/.gemini present: default install touches only antigravity and does NOT create .codex or .claude
+  const home = makeTempHome(t);
+  fs.mkdirSync(path.join(home, '.gemini'), { recursive: true });
+  const ctx = resolveRuntimeContext({
+    repoRoot: REPO_ROOT,
+    homeDir: home,
+    env: {},
+    dotEnv: { CONTEXT7_API_KEY: 'dummy-ctx7-key' },
+  });
+
+  const autoReports = runInstall(ctx, { harnesses: [], all: false, dryRun: false, noBackup: true });
+  assert.deepEqual(autoReports.map((r) => r.harness), ['antigravity']);
+  assert.ok(fs.existsSync(path.join(home, '.gemini', 'config', 'mcp_config.json')));
+  assert.equal(fs.existsSync(path.join(home, '.codex')), false);
+  assert.equal(fs.existsSync(path.join(home, '.claude')), false);
+  assert.equal(fs.existsSync(path.join(home, '.claude.json')), false);
+
+  // --all installs all 3 harnesses
+  const allReports = runInstall(ctx, { harnesses: [], all: true, dryRun: false, noBackup: true });
+  assert.deepEqual(allReports.map((r) => r.harness), ['antigravity', 'codex', 'claude']);
+  assert.ok(fs.existsSync(path.join(home, '.codex', 'config.toml')));
+  assert.ok(fs.existsSync(path.join(home, '.claude', 'settings.json')));
+  assert.ok(fs.existsSync(path.join(home, '.claude.json')));
+});
+
+test('runDoctor includes harnessChecks accurately for isolated homeDir and PATH', (t) => {
+  const home = makeTempHome(t);
+  const fakeBin = path.join(home, 'fake-bin');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.mkdirSync(path.join(home, '.gemini'), { recursive: true });
+  const codexExe = path.join(fakeBin, process.platform === 'win32' ? 'codex.cmd' : 'codex');
+  fs.writeFileSync(codexExe, '@echo off\n', 'utf8');
+
+  const ctx = resolveRuntimeContext({
+    repoRoot: REPO_ROOT,
+    homeDir: home,
+    env: { PATH: fakeBin },
+    dotEnv: {},
+  });
+
+  const doc = runDoctor(ctx, { bootstrap: false });
+  assert.ok(Array.isArray(doc.harnessChecks));
+  assert.deepEqual(
+    doc.harnessChecks.map((h) => ({ name: h.name, ok: h.ok, path: h.path })),
+    [
+      { name: 'antigravity', ok: true, path: path.join(home, '.gemini') },
+      { name: 'codex', ok: true, path: codexExe },
+      { name: 'claude', ok: false, path: null },
+    ],
+  );
 });
