@@ -1,7 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { mergeTomlSections, removePathIfExists, syncManagedBlock, writeJsonMerged, writeTextIfChanged } from '../lib/fs-safe.mjs';
+import {
+  ensureDirLink,
+  mergeTomlSections,
+  removeOwnedLink,
+  removePathIfExists,
+  syncManagedBlock,
+  writeJsonMerged,
+  writeTextIfChanged,
+} from '../lib/fs-safe.mjs';
 import { readAgentBody, renderCombinedRules, tomlString } from '../lib/render.mjs';
+
+const LEGACY_DESIGN_SKILLS = ['figma', 'toolcraft', 'ui-audit'];
 
 const AGENT_DESCRIPTIONS = {
   dev: 'Specialist subagent for software development, computer science, algorithms, architecture, security auditing (Trivy + Opengrep), structural refactoring (ast-grep), performance benchmarking (hyperfine + k6), PostgreSQL analysis (psql), and debugging, with an exclusive Context7 MCP for up-to-date code and documentation lookup.',
@@ -124,12 +134,28 @@ export function installCodex(ctx, opts = {}) {
     if (removed) results.push(removed);
   }
 
-  // 4. Render ~/.codex/agents/{dev,reviewer}.toml
+  // 4. Link core/skills/* -> ~/.codex/skills/* and clean up legacy design-only skill links
+  const skillsSrcDir = path.join(ctx.repoRoot, 'core', 'skills');
+  const codexSkillsDir = path.join(codexDir, 'skills');
+  for (const legacySkill of LEGACY_DESIGN_SKILLS) {
+    const removed = removeOwnedLink(path.join(codexSkillsDir, legacySkill), skillsSrcDir, opts);
+    if (removed) results.push(removed);
+  }
+  const skillNames = fs
+    .readdirSync(skillsSrcDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  for (const skill of skillNames) {
+    results.push(ensureDirLink(path.join(skillsSrcDir, skill), path.join(codexSkillsDir, skill), opts));
+  }
+
+  // 5. Render ~/.codex/agents/{dev,reviewer}.toml
   for (const name of ['dev', 'reviewer']) {
     results.push(writeTextIfChanged(path.join(codexDir, 'agents', `${name}.toml`), renderCodexAgentToml(ctx, name), opts));
   }
 
-  // 5. Sync ~/.codex/AGENTS.md with managed markers
+  // 6. Sync ~/.codex/AGENTS.md with managed markers
   const agentsMdPath = path.join(codexDir, 'AGENTS.md');
   const existingAgentsMd = fs.existsSync(agentsMdPath) ? fs.readFileSync(agentsMdPath, 'utf8') : '';
   const nextAgentsMd = syncManagedBlock(existingAgentsMd, renderCombinedRules(ctx));

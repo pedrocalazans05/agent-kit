@@ -14,6 +14,33 @@ import { readAgentBody, resolvePortableText, yamlDoubleQuoted } from '../lib/ren
 const DEV_SKILLS = ['ast-grep', 'beads', 'lsp-cli', 'opengrep', 'perf-bench', 'postgres-cli', 'trivy'];
 const REVIEWER_SKILLS = ['pr-review'];
 
+const PLUGIN_MANIFESTS = {
+  dev: {
+    name: 'dev',
+    displayName: 'Dev Engineer',
+    version: '1.4.0',
+    description:
+      'Subagente poliglota de engenharia de software e ciência da computação com Context7 MCP exclusivo, hooks de contexto/higiene (SessionStart + Stop) e CLIs/skills locais (Trivy, Opengrep, ast-grep, hyperfine, k6, PostgreSQL, uv, rg e jq).',
+    suggestedPrompts: [
+      'Planeje e implemente esta funcionalidade respeitando a arquitetura existente, os requisitos e os padrões do repositório.',
+      'Investigue este problema, formule hipóteses, encontre a causa raiz e proponha uma correção segura e verificável.',
+      'Revise este código considerando corretude, segurança, desempenho, concorrência, manutenibilidade e convenções do projeto.',
+    ],
+  },
+  reviewer: {
+    name: 'reviewer',
+    displayName: 'Code Reviewer',
+    version: '1.0.0',
+    description:
+      'Subagente adversarial somente-leitura para revisão de código e PRs com harness determinístico (Opengrep SAST, Trivy, ast-grep, rg, Git/gh) e Context7 MCP exclusivo.',
+    suggestedPrompts: [
+      'Peça ao subagente reviewer para auditar minhas alterações locais (working tree) focando em bugs reais, segurança e regressões.',
+      'Peça ao subagente reviewer para revisar o diff desta branch contra main com análise cross-file de callers e filtro de falsos positivos.',
+      'Peça ao subagente reviewer para auditar o PR #N no GitHub usando o harness determinístico (Opengrep + Trivy) e validação de APIs via Context7.',
+    ],
+  },
+};
+
 const ANTIGRAVITY_DEV_SUBAGENT_SECTION = `- **\`invoke_subagent\` / \`manage_subagents\` (Tiered Risk-Based Review Gate):**
   - **Tier 1 — Trivial (\`<= 20\` changed lines, single local fix/config/docs, no new contracts or security surface):** Verify directly with targeted checks; no \`reviewer\` subagent needed.
   - **Tier 2 — Low Risk (\`<= 3\` modified files, all relevant tests/typechecks pass, and zero critical \`risk_signals\` from \`collect_review_context.mjs\` — i.e., no auth/security, secrets, SQL/migrations, lockfiles/manifests, IaC/Docker, concurrency/crypto, or public API breaking changes):** Self-verify using \`node C:\\Users\\Pedro\\agent-kit\\core\\skills\\pr-review\\scripts\\collect_review_context.mjs --repo . --mode working\` + native checks/tests and report \`Review Tier: Low Risk (self-verified)\` with observed evidence; no \`reviewer\` subagent needed.
@@ -263,7 +290,20 @@ export function installAntigravity(ctx, opts = {}) {
   }
 
   for (const agentName of ['dev', 'reviewer']) {
-    const agentPath = path.join(geminiConfigDir, 'plugins', agentName, 'agents', `${agentName}.md`);
+    const pluginDir = path.join(geminiConfigDir, 'plugins', agentName);
+    const manifest = PLUGIN_MANIFESTS[agentName];
+    results.push(
+      writeJsonMerged(
+        path.join(pluginDir, 'plugin.json'),
+        (existing) => ({
+          ...existing,
+          ...manifest,
+          suggestedPrompts: [...manifest.suggestedPrompts],
+        }),
+        opts,
+      ),
+    );
+    const agentPath = path.join(pluginDir, 'agents', `${agentName}.md`);
     results.push(writeTextIfChanged(agentPath, renderAntigravityAgentMd(ctx, agentName), opts));
   }
 

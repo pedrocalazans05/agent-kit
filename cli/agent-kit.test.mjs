@@ -118,6 +118,18 @@ test('antigravity adapter merges mcp_config.json, scopes skills & codebase-memor
   assert.equal(mcpCfg.mcpServers['memory-decisions'].env.MEMORY_FILE_PATH, path.join(home, '.agent-memory', 'memory-decisions.jsonl'));
   assert.deepEqual(mcpCfg.mcpServers['codebase-memory-mcp'].enabledTools, ['get_architecture', 'search_graph']);
 
+  const devManifest = JSON.parse(fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'dev', 'plugin.json'), 'utf8'));
+  assert.equal(devManifest.name, 'dev');
+  assert.equal(devManifest.displayName, 'Dev Engineer');
+  assert.equal(devManifest.version, '1.4.0');
+  assert.ok(Array.isArray(devManifest.suggestedPrompts) && devManifest.suggestedPrompts.length === 3);
+
+  const reviewerManifest = JSON.parse(fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'reviewer', 'plugin.json'), 'utf8'));
+  assert.equal(reviewerManifest.name, 'reviewer');
+  assert.equal(reviewerManifest.displayName, 'Code Reviewer');
+  assert.equal(reviewerManifest.version, '1.0.0');
+  assert.ok(Array.isArray(reviewerManifest.suggestedPrompts) && reviewerManifest.suggestedPrompts.length === 3);
+
   const devMd = fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'dev', 'agents', 'dev.md'), 'utf8');
   assert.ok(devMd.includes('invoke_subagent'));
   assert.ok(devMd.includes('Tier 2 — Low Risk'));
@@ -213,12 +225,30 @@ enabled = true
   fs.writeFileSync(legacyDesignToml, 'name = "design"\n', 'utf8');
   fs.writeFileSync(legacyDesignCfg, '# legacy\n', 'utf8');
 
+  // Pre-seed ~/.codex/skills/.system and legacy agent-kit-owned design skill links
+  const systemSkillDir = path.join(codexDir, 'skills', '.system');
+  fs.mkdirSync(systemSkillDir, { recursive: true });
+  fs.writeFileSync(path.join(systemSkillDir, 'system.txt'), 'keep-system-dir', 'utf8');
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  for (const legacySkill of ['figma', 'toolcraft', 'ui-audit']) {
+    fs.symlinkSync(
+      path.join(REPO_ROOT, 'core', 'skills', legacySkill),
+      path.join(codexDir, 'skills', legacySkill),
+      linkType,
+    );
+  }
+
   const ctx = resolveRuntimeContext({ repoRoot: REPO_ROOT, homeDir: home, env: {}, dotEnv: {} });
 
   // Dry-run must report removals without deleting files or stripping config.toml
   const dry = installCodex(ctx, { codexDir, dryRun: true });
   assert.ok(dry.results.some((r) => r.status === 'removed' && r.path === legacyDesignToml));
   assert.ok(dry.results.some((r) => r.status === 'removed' && r.path === legacyDesignCfg));
+  for (const legacySkill of ['figma', 'toolcraft', 'ui-audit']) {
+    const linkPath = path.join(codexDir, 'skills', legacySkill);
+    assert.ok(dry.results.some((r) => r.status === 'removed' && r.path === linkPath));
+    assert.ok(fs.lstatSync(linkPath).isSymbolicLink());
+  }
   assert.ok(fs.existsSync(legacyDesignToml));
   assert.ok(fs.existsSync(legacyDesignCfg));
   assert.ok(fs.readFileSync(path.join(codexDir, 'config.toml'), 'utf8').includes('[mcp_servers.shadcn]'));
@@ -228,6 +258,22 @@ enabled = true
   assert.ok(first.results.some((r) => r.status === 'removed' && r.path === legacyDesignCfg));
   assert.equal(fs.existsSync(legacyDesignToml), false);
   assert.equal(fs.existsSync(legacyDesignCfg), false);
+  for (const legacySkill of ['figma', 'toolcraft', 'ui-audit']) {
+    assert.throws(() => fs.lstatSync(path.join(codexDir, 'skills', legacySkill)));
+  }
+
+  const expectedCoreSkills = fs
+    .readdirSync(path.join(REPO_ROOT, 'core', 'skills'), { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  assert.equal(expectedCoreSkills.length, 8);
+  for (const skill of expectedCoreSkills) {
+    assert.ok(fs.existsSync(path.join(codexDir, 'skills', skill, 'SKILL.md')), `Missing linked Codex skill: ${skill}`);
+  }
+  assert.ok(fs.existsSync(path.join(codexDir, 'skills', 'ast-grep', 'SKILL.md')));
+  assert.ok(fs.existsSync(path.join(codexDir, 'skills', 'pr-review', 'SKILL.md')));
+  assert.equal(fs.readFileSync(path.join(systemSkillDir, 'system.txt'), 'utf8'), 'keep-system-dir');
 
   const toml = fs.readFileSync(path.join(codexDir, 'config.toml'), 'utf8');
   assert.ok(toml.includes('model = "gpt-6.2-sol"'));
