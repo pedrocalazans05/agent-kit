@@ -13,7 +13,6 @@ import { formatBackupTimestamp } from './lib/fs-safe.mjs';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VALID_HARNESSES = ['antigravity', 'codex', 'claude'];
 const SYSTEM_ONE_DEFAULT_REPO = 'https://github.com/pedrocalazans05/system-one.git';
-const SYSTEM_ONE_DEFAULT_DIR = 'D:\\Development\\system-one';
 
 export const DOCTOR_TOOLS = [
   { name: 'node', required: true, installWin: 'winget install OpenJS.NodeJS.LTS' },
@@ -274,7 +273,8 @@ export function ensureSystemOneInstalled(
     repoUrl = null,
   } = {},
 ) {
-  const targetDir = installDir || ctx.env?.S1_HOME || SYSTEM_ONE_DEFAULT_DIR;
+  const defaultSiblingDir = path.join(path.dirname(ctx.repoRoot), 'system-one');
+  const targetDir = installDir || ctx.env?.S1_HOME || defaultSiblingDir;
   const targetRepo = repoUrl || ctx.env?.SYSTEM_ONE_REPO || SYSTEM_ONE_DEFAULT_REPO;
 
   if (skipSystemOne) {

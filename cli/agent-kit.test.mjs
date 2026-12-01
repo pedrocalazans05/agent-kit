@@ -766,6 +766,14 @@ test('ensureSystemOneInstalled supports --skip-system-one, dry-run, clone+instal
   const nonWin = ensureSystemOneInstalled(ctx, { installDir: targetDir, platform: 'linux' });
   assert.equal(nonWin.status, 'skipped');
 
+  // Default targetDir resolves alongside agent-kit (sibling folder) when S1_HOME is unset
+  const defaultDry = ensureSystemOneInstalled(ctx, {
+    dryRun: true,
+    platform: 'win32',
+    runner: () => ({ status: 0 }),
+  });
+  assert.equal(defaultDry.installDir, path.join(path.dirname(REPO_ROOT), 'system-one'));
+
   // Dry-run when directory does not exist yet
   const dry = ensureSystemOneInstalled(ctx, {
     dryRun: true,
