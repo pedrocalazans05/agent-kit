@@ -16,9 +16,9 @@
  * Usage:
  *   node collect_review_context.mjs [--repo <path>] [--mode working|staged|branch|pr|range]
  *                                   [--base <ref>] [--range <A>..<B>] [--pr <num>]
- *                                   [--issue <id>] [--out <path>] [--max-diff-chars <n>]
- *                                   [--no-function-context] [--full-stdout]
- *                                   [--skip-opengrep] [--skip-trivy]
+ *                                   [--spec <path>] [--issue <num>] [--out <path>]
+ *                                   [--max-diff-chars <n>] [--no-function-context]
+ *                                   [--full-stdout] [--skip-opengrep] [--skip-trivy]
  */
 
 import { spawnSync } from 'node:child_process';
@@ -49,15 +49,12 @@ const GIT_SAFE_PREFIX = [
   'diff.external=',
 ];
 
-const WINGET_PKG_PATTERN = /^(AquaSecurity\.Trivy|BurntSushi\.ripgrep|ast-grep\.ast-grep|jqlang\.jq|sharkdp\.hyperfine|UniversalCtags\.Ctags|Wilfred\.difftastic|nextest\.cargo-nextest|Mozilla\.sccache|astral-sh\.uv|GasTownHall\.Beads|XAMPPRocky\.tokei|biomejs\.biome)/i;
+const WINGET_PKG_PATTERN = /^(AquaSecurity\.Trivy|BurntSushi\.ripgrep|ast-grep\.ast-grep|jqlang\.jq|sharkdp\.hyperfine|UniversalCtags\.Ctags|Wilfred\.difftastic|nextest\.cargo-nextest|Mozilla\.sccache|astral-sh\.uv|XAMPPRocky\.tokei|biomejs\.biome)/i;
 
-const ISSUE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const BEADS_MAX_TITLE_CHARS = 200;
-const BEADS_MAX_DESC_CHARS = 1200;
-const BEADS_MAX_AC_CHARS = 1200;
-const BEADS_MAX_NOTES_CHARS = 600;
-const BEADS_MAX_LABELS = 20;
-const BEADS_MAX_LABEL_CHARS = 64;
+const SPEC_MAX_BYTES = 16384;
+const SPEC_MAX_CHARS = 8000;
+const ISSUE_TITLE_MAX_CHARS = 240;
+const ISSUE_BODY_MAX_CHARS = 4000;
 
 const DIFF_LINE_TOLERANCE = 3;
 const MAX_OPENGREP_PER_RULE = 10;
@@ -99,8 +96,8 @@ export function parseArgs(argv) {
     base: null,
     range: null,
     pr: null,
+    spec: null,
     issue: null,
-    issueExplicit: false,
     out: null,
     maxDiffChars: 200000,
     functionContext: true,
@@ -119,10 +116,9 @@ export function parseArgs(argv) {
     } else if (arg === '--base' && argv[i + 1]) opts.base = argv[++i];
     else if (arg === '--range' && argv[i + 1]) opts.range = argv[++i];
     else if (arg === '--pr' && argv[i + 1]) opts.pr = argv[++i];
-    else if (arg === '--issue') {
-      opts.issue = i + 1 < argv.length ? argv[++i] : '';
-      opts.issueExplicit = true;
-    } else if (arg === '--out' && argv[i + 1]) opts.out = argv[++i];
+    else if (arg === '--spec' && argv[i + 1]) opts.spec = argv[++i];
+    else if (arg === '--issue' && argv[i + 1]) opts.issue = argv[++i];
+    else if (arg === '--out' && argv[i + 1]) opts.out = argv[++i];
     else if (arg === '--max-diff-chars' && argv[i + 1]) opts.maxDiffChars = Number(argv[++i]) || 200000;
     else if (arg === '--no-function-context') opts.functionContext = false;
     else if (arg === '--full-stdout') opts.fullStdout = true;
@@ -151,15 +147,9 @@ function validatePrNumber(value) {
   return null;
 }
 
-export function validateIssueId(value) {
-  if (typeof value !== 'string' || !value) {
-    return '--issue must be a non-empty Beads issue ID.';
-  }
-  if (value.startsWith('-')) {
-    return "--issue must not start with '-' (flag injection blocked).";
-  }
-  if (value.includes('..') || !ISSUE_ID_PATTERN.test(value)) {
-    return '--issue must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without ".." (invalid characters or flag injection blocked).';
+export function validateGhIssueNumber(value) {
+  if (!value || !/^\d+$/.test(String(value))) {
+    return '--issue must be a positive integer GitHub issue number (flag injection blocked).';
   }
   return null;
 }
@@ -1030,28 +1020,8 @@ function collectGitScope(repoDir, opts, env, tools) {
 }
 
 // ---------------------------------------------------------------------------
-// Read-Only Beads (`bd`) Context Collection & Security Preflight
+// Offline Spec (--spec) & Optional GitHub Issue (--issue) Context
 // ---------------------------------------------------------------------------
-
-const MAX_BEADS_CONFIG_BYTES = 65536;
-const MAX_BEADS_AUDIT_DEPTH = 3;
-const MAX_BEADS_AUDIT_ENTRIES = 500;
-
-const BEADS_FORBIDDEN_META_KEYS = new Set([
-  'dolt_server_host',
-  'dolt_server_port',
-  'dolt_server_socket',
-  'dolt_server_user',
-  'dolt_server_password',
-  'server_host',
-  'server_port',
-  'redirect',
-  'remote_url',
-  'sync_url',
-]);
-
-const BEADS_PATH_META_KEYS = new Set(['dolt_data_dir', 'data_dir', 'db_path', 'beads_dir']);
-const BEADS_MAYBE_PATH_META_KEYS = new Set(['database', 'dolt_database']);
 
 function isInsideCanonicalDir(candidatePath, canonicalRootLower) {
   const resolved = canonicalPathLower(candidatePath);
@@ -1060,193 +1030,13 @@ function isInsideCanonicalDir(candidatePath, canonicalRootLower) {
   return resolved.startsWith(prefix);
 }
 
-function readBoundedRegularFile(filePath, maxBytes = MAX_BEADS_CONFIG_BYTES) {
-  const st = fs.lstatSync(filePath);
-  if (st.isSymbolicLink() || !st.isFile()) {
-    return { ok: false, reason: 'non-regular or symlinked beads config file rejected' };
-  }
-  if (st.size > maxBytes) {
-    return { ok: false, reason: 'oversized beads config file rejected' };
-  }
-  return { ok: true, text: fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '') };
-}
-
-/**
- * Pure-Node security preflight for untrusted `.beads/` directories.
- * Blocks SSRF (`dolt_mode: server`, `dolt_server_*`), cross-repo exfiltration
- * (`.beads/redirect`, external `dolt_data_dir`, `repos.additional`), Windows UNC/SMB
- * NTLMv2 leaks, and symlinks/NTFS junctions inside `.beads/`.
- */
-export function auditBeadsDirSafe(beadsRoot) {
-  const beadsDir = path.join(beadsRoot, '.beads');
-  let rootSt;
-  try {
-    rootSt = fs.lstatSync(beadsDir);
-  } catch {
-    return { ok: false, reason: '.beads directory not readable' };
-  }
-  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
-    return { ok: false, reason: 'symlinked or non-directory .beads rejected' };
-  }
-
-  const canonicalBeadsLower = canonicalPathLower(beadsDir);
-  let scanned = 0;
-
-  function scanTree(dirPath, depth) {
-    let entries;
-    try {
-      entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    } catch {
-      return { ok: false, reason: 'unreadable .beads directory entry' };
-    }
-    for (const entry of entries) {
-      if (++scanned > MAX_BEADS_AUDIT_ENTRIES) {
-        return { ok: false, reason: '.beads directory entry limit exceeded' };
-      }
-      const fullPath = path.join(dirPath, entry.name);
-      const lower = entry.name.toLowerCase();
-      if (depth === 0) {
-        if (lower === 'redirect') {
-          return { ok: false, reason: '.beads/redirect rejected (cross-repo/UNC risk)' };
-        }
-        if (lower === 'dolt-server.port' || /^dolt-server\./i.test(lower)) {
-          return { ok: false, reason: '.beads/dolt-server.* rejected (server mode risk)' };
-        }
-      }
-      let st;
-      try {
-        st = fs.lstatSync(fullPath);
-      } catch {
-        return { ok: false, reason: `unreadable .beads entry: ${entry.name}` };
-      }
-      if (entry.isSymbolicLink() || st.isSymbolicLink()) {
-        return { ok: false, reason: `symlink/junction inside .beads rejected: ${entry.name}` };
-      }
-      if (st.isDirectory() && depth < MAX_BEADS_AUDIT_DEPTH) {
-        const sub = scanTree(fullPath, depth + 1);
-        if (!sub.ok) return sub;
-      }
-    }
-    return { ok: true };
-  }
-
-  const treeCheck = scanTree(beadsDir, 0);
-  if (!treeCheck.ok) return treeCheck;
-
-  // Audit .beads/metadata.json if present
-  const metaPath = path.join(beadsDir, 'metadata.json');
-  if (fs.existsSync(metaPath)) {
-    let fileRes;
-    try {
-      fileRes = readBoundedRegularFile(metaPath);
-    } catch {
-      return { ok: false, reason: 'unreadable .beads/metadata.json' };
-    }
-    if (!fileRes.ok) return fileRes;
-    let meta;
-    try {
-      meta = JSON.parse(fileRes.text);
-    } catch {
-      return { ok: false, reason: 'malformed .beads/metadata.json rejected' };
-    }
-    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
-      return { ok: false, reason: 'non-object .beads/metadata.json rejected' };
-    }
-    for (const [k, v] of Object.entries(meta)) {
-      // Reject non-ASCII keys to block Go encoding/json unicode.EqualFold bypasses (e.g., long-s / Kelvin sign)
-      if (!/^[\x20-\x7E]+$/.test(k)) {
-        return { ok: false, reason: 'non-ASCII key in metadata.json rejected' };
-      }
-      const keyLower = k.toLowerCase();
-      if (keyLower === 'dolt_mode') {
-        if (v !== null && (typeof v !== 'string' || v.trim().toLowerCase() !== 'embedded')) {
-          return { ok: false, reason: `non-embedded dolt_mode (${String(v)}) rejected` };
-        }
-        continue;
-      }
-      if (
-        BEADS_FORBIDDEN_META_KEYS.has(keyLower) ||
-        /(?:server|host|port|socket|remote|sync|redirect|proxy|url|uri)/i.test(keyLower)
-      ) {
-        if (v !== undefined && v !== null && v !== false && v !== 0 && String(v).trim() !== '') {
-          return { ok: false, reason: `forbidden metadata.json key "${k}" rejected` };
-        }
-        continue;
-      }
-      if (typeof v !== 'string') continue;
-      const trimmed = v.trim();
-      if (!trimmed) continue;
-      if (isUncPath(trimmed)) {
-        return { ok: false, reason: `UNC path in metadata.json "${k}" rejected` };
-      }
-      if (BEADS_PATH_META_KEYS.has(keyLower)) {
-        if (/^~(?=$|[/\\])/.test(trimmed)) {
-          return { ok: false, reason: `home-relative path in metadata.json "${k}" rejected` };
-        }
-        const resolved = path.resolve(beadsDir, trimmed);
-        if (!isInsideCanonicalDir(resolved, canonicalBeadsLower)) {
-          return { ok: false, reason: `external path in metadata.json "${k}" rejected` };
-        }
-      } else if (BEADS_MAYBE_PATH_META_KEYS.has(keyLower) && (/[\\/:]/.test(trimmed) || trimmed.includes('..') || /^~(?=$|[/\\])/.test(trimmed))) {
-        if (/^~(?=$|[/\\])/.test(trimmed)) {
-          return { ok: false, reason: `home-relative path in metadata.json "${k}" rejected` };
-        }
-        const resolved = path.resolve(beadsDir, trimmed);
-        if (!isInsideCanonicalDir(resolved, canonicalBeadsLower)) {
-          return { ok: false, reason: `external path in metadata.json "${k}" rejected` };
-        }
-      }
-    }
-  }
-
-  // Audit .beads/config.yaml if present
-  const cfgPath = path.join(beadsDir, 'config.yaml');
-  if (fs.existsSync(cfgPath)) {
-    let cfgRes;
-    try {
-      cfgRes = readBoundedRegularFile(cfgPath);
-    } catch {
-      return { ok: false, reason: 'unreadable .beads/config.yaml' };
-    }
-    if (!cfgRes.ok) return cfgRes;
-    for (const rawLine of cfgRes.text.split(/\r?\n/)) {
-      const noComment = rawLine.replace(/#.*$/, '').trim();
-      if (!noComment) continue;
-      if (/(?:^|[\s"'=:])(?:\\\\|\/\/)[^\s]/.test(noComment)) {
-        return { ok: false, reason: 'UNC/network path in .beads/config.yaml rejected' };
-      }
-      if (/^['"]?(?:repos|dolt(?:[._-][a-z0-9._-]+)?|server(?:[._-][a-z0-9._-]+)?|db(?:[-_]?path)?|beads[-_]?dir|backup|sync|remote|redirect|export|import)['"]?\s*:/i.test(noComment)) {
-        return { ok: false, reason: 'potentially unsafe key in .beads/config.yaml rejected' };
-      }
-      if (/(?:^|[\s"'=:])~(?:\/|\\|$)/.test(noComment) || /(?:^|[\s"'=:/\\])\.\.(?:\/|\\|$)/.test(noComment) || /(?:^|[\s"'=:])[A-Za-z]:[\\/]/.test(noComment)) {
-        return { ok: false, reason: 'external path traversal in .beads/config.yaml rejected' };
-      }
-    }
-  }
-
-  return { ok: true };
-}
-
-function buildSafeBeadsEnv(baseEnv, beadsRoot) {
-  const bdEnv = { ...baseEnv };
-  for (const key of Object.keys(bdEnv)) {
-    if (/^(BEADS|BD)_/i.test(key)) {
-      delete bdEnv[key];
-    }
-  }
-  bdEnv.BEADS_DIR = path.join(beadsRoot, '.beads');
-  bdEnv.BEADS_DOLT_AUTO_START = '0';
-  bdEnv.NO_COLOR = '1';
-  return bdEnv;
-}
-
 function truncateCodePoints(str, maxChars) {
   const chars = Array.from(String(str ?? ''));
   if (chars.length <= maxChars) return chars.join('');
   return `${chars.slice(0, Math.max(0, maxChars - 3)).join('')}...`;
 }
 
-function normalizeBeadsSingleLine(value) {
+function normalizeSingleLine(value) {
   return String(value ?? '')
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
     .replace(/\p{Cf}/gu, '')
@@ -1254,16 +1044,12 @@ function normalizeBeadsSingleLine(value) {
     .trim();
 }
 
-function normalizeBeadsMultiline(value) {
+function normalizeMultiline(value) {
   return String(value ?? '')
     .replace(/\r\n?/g, '\n')
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, ' ')
     .replace(/\p{Cf}/gu, '')
     .trim();
-}
-
-function sanitizeBeadsSingleLine(value, maxChars) {
-  return truncateCodePoints(normalizeBeadsSingleLine(value), maxChars);
 }
 
 const INLINE_SECRET_PATTERNS = [
@@ -1286,169 +1072,71 @@ function redactInlineSecrets(text) {
   return out;
 }
 
-function findBeadsRoot(repoDir, gitRoot = null) {
-  const seen = new Set();
-  for (const dir of [repoDir, gitRoot]) {
-    if (!dir) continue;
-    const resolved = path.resolve(dir);
-    const key = resolved.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const candidate = path.join(resolved, '.beads');
-    try {
-      if (fs.existsSync(candidate) && fs.lstatSync(candidate).isDirectory()) {
-        return resolved;
-      }
-    } catch {
-      // Ignore inaccessible paths
-    }
+export function collectSpecContext(repoDir, specPath) {
+  if (!specPath) return null;
+  if (typeof specPath !== 'string' || /[\0\r\n]/.test(specPath) || isUncPath(specPath)) {
+    return { status: 'error', path: String(specPath), reason: 'invalid --spec path' };
   }
-  return null;
+  const absRepo = canonicalPathLower(repoDir);
+  const absSpec = path.resolve(repoDir, specPath);
+  if (!isInsideCanonicalDir(absSpec, absRepo)) {
+    return { status: 'error', path: specPath, reason: '--spec path must stay inside repository root' };
+  }
+  try {
+    const st = fs.lstatSync(absSpec);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { status: 'error', path: specPath, reason: 'non-regular or symlinked --spec file rejected' };
+    }
+    const fd = fs.openSync(absSpec, 'r');
+    try {
+      const buf = Buffer.alloc(Math.min(st.size, SPEC_MAX_BYTES));
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      const raw = buf.subarray(0, bytesRead).toString('utf8').replace(/^\uFEFF/, '');
+      const content = truncateCodePoints(redactInlineSecrets(normalizeMultiline(raw)), SPEC_MAX_CHARS);
+      return {
+        status: 'ok',
+        path: normalizeRelPath(path.relative(repoDir, absSpec)),
+        truncated: st.size > SPEC_MAX_BYTES || content.length >= SPEC_MAX_CHARS,
+        content,
+      };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    return { status: 'error', path: specPath, reason: normalizeSingleLine(err.message) };
+  }
 }
 
-export function sanitizeBeadsIssue(raw) {
-  const labels = Array.isArray(raw.labels)
-    ? raw.labels
-        .filter((l) => typeof l === 'string' && l.trim())
-        .slice(0, BEADS_MAX_LABELS)
-        .map((l) => truncateCodePoints(redactInlineSecrets(normalizeBeadsSingleLine(l)), BEADS_MAX_LABEL_CHARS))
-    : [];
-
-  return {
-    id: sanitizeBeadsSingleLine(raw.id ?? '', 64),
-    title: truncateCodePoints(redactInlineSecrets(normalizeBeadsSingleLine(raw.title ?? '')), BEADS_MAX_TITLE_CHARS),
-    status: sanitizeBeadsSingleLine(raw.status ?? '', 32),
-    priority: typeof raw.priority === 'number' && Number.isFinite(raw.priority) ? raw.priority : null,
-    issue_type: sanitizeBeadsSingleLine(raw.issue_type ?? raw.type ?? '', 32),
-    labels,
-    description: truncateCodePoints(redactInlineSecrets(normalizeBeadsMultiline(raw.description ?? '')), BEADS_MAX_DESC_CHARS),
-    acceptance_criteria: truncateCodePoints(redactInlineSecrets(normalizeBeadsMultiline(raw.acceptance_criteria ?? '')), BEADS_MAX_AC_CHARS),
-    notes: truncateCodePoints(redactInlineSecrets(normalizeBeadsMultiline(raw.notes ?? '')), BEADS_MAX_NOTES_CHARS),
-  };
-}
-
-/**
- * Collects read-only Beads (`bd`) context for the review scope.
- * Fast-path: pure fs.existsSync check on `.beads/` guarantees 0 subprocess cost on repos without Beads.
- * Hardened with pure-Node `.beads/` security preflight and isolated `BEADS_*`/`BD_*` env.
- * Never throws or fails the collector on `bd` error/timeout.
- */
-export function collectBeadsContext(repoDir, opts, env, bdExe, { gitRoot = null } = {}) {
-  if (opts?.issueExplicit || (opts?.issue !== null && opts?.issue !== undefined)) {
-    const issueErr = validateIssueId(opts.issue);
-    if (issueErr) {
-      return { status: 'error', reason: issueErr, linked_issue: null };
-    }
+export function collectGhIssueContext(repoDir, issueArg, env, ghExe) {
+  if (issueArg === null || issueArg === undefined) return null;
+  const err = validateGhIssueNumber(issueArg);
+  if (err) {
+    return { status: 'error', reason: err };
   }
-
-  const beadsRoot = findBeadsRoot(repoDir, gitRoot);
-  if (!beadsRoot) {
-    return { status: 'not_initialized', linked_issue: null };
+  const num = Number(issueArg);
+  if (!ghExe) {
+    return { status: 'unavailable', number: num, note: 'gh CLI unavailable; --issue ignored' };
   }
-
-  const safety = auditBeadsDirSafe(beadsRoot);
-  if (!safety.ok) {
-    return {
-      status: 'skipped',
-      reason: `beads safety preflight rejected: ${safety.reason}`,
-      linked_issue: null,
-    };
-  }
-
-  if (!bdExe) {
-    return { status: 'unavailable', linked_issue: null };
-  }
-
-  const explicitId = opts?.issue || null;
-  const args = explicitId
-    ? ['--readonly', '--no-color', 'show', `--id=${explicitId}`, '--json']
-    : ['--readonly', '--no-color', 'show', '--current', '--json'];
-
-  const bdEnv = buildSafeBeadsEnv(env, beadsRoot);
-  const res = runCmd(bdExe, args, { cwd: beadsRoot, env: bdEnv, timeoutMs: 4000 });
-  if (res.error) {
-    return {
-      status: 'error',
-      reason: sanitizeBeadsSingleLine(res.error, 200),
-      linked_issue: null,
-    };
-  }
-
-  const rawStdout = (res.stdout || '').trim();
-  let parsed = null;
-  if (rawStdout) {
-    try {
-      parsed = JSON.parse(rawStdout);
-    } catch {
-      parsed = null;
-    }
-  }
-
+  const res = runCmd(ghExe, ['issue', 'view', String(num), '--json', 'number,title,body,url'], {
+    cwd: repoDir,
+    env,
+    timeoutMs: 6000,
+  });
   if (!res.ok) {
-    const errDetail = [parsed && typeof parsed === 'object' ? parsed.error : '', res.stderr]
-      .filter(Boolean)
-      .join(' ')
-      .trim();
-    if (!explicitId && /no current issue|no active issue|no issues found/i.test(errDetail)) {
-      return { status: 'no_active_issue', linked_issue: null };
-    }
-    if (explicitId && /no issues found|not found/i.test(errDetail)) {
-      return { status: 'not_found', requested_id: explicitId, linked_issue: null };
-    }
+    return { status: 'unavailable', number: num, note: 'gh issue view unavailable or unauthenticated; --issue ignored' };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout);
     return {
-      status: 'error',
-      reason: sanitizeBeadsSingleLine(errDetail || `bd exited with code ${res.status}`, 200),
-      linked_issue: null,
+      status: 'ok',
+      number: parsed.number ?? num,
+      title: truncateCodePoints(redactInlineSecrets(normalizeSingleLine(parsed.title ?? '')), ISSUE_TITLE_MAX_CHARS),
+      body: truncateCodePoints(redactInlineSecrets(normalizeMultiline(parsed.body ?? '')), ISSUE_BODY_MAX_CHARS),
+      url: normalizeSingleLine(parsed.url ?? ''),
     };
+  } catch {
+    return { status: 'unavailable', number: num, note: 'failed to parse gh issue view JSON; --issue ignored' };
   }
-
-  let rawIssue = null;
-  if (Array.isArray(parsed)) {
-    if (parsed.length === 0) {
-      return {
-        status: explicitId ? 'not_found' : 'no_active_issue',
-        ...(explicitId ? { requested_id: explicitId } : {}),
-        linked_issue: null,
-      };
-    }
-    rawIssue = parsed[0];
-  } else if (parsed && typeof parsed === 'object') {
-    if (parsed.error && !parsed.id) {
-      if (!explicitId && /no current issue|no active issue/i.test(String(parsed.error))) {
-        return { status: 'no_active_issue', linked_issue: null };
-      }
-      return {
-        status: 'error',
-        reason: sanitizeBeadsSingleLine(parsed.error, 200),
-        linked_issue: null,
-      };
-    }
-    rawIssue = parsed;
-  } else {
-    return { status: 'error', reason: 'unexpected JSON output from bd', linked_issue: null };
-  }
-
-  if (!rawIssue || typeof rawIssue !== 'object' || !rawIssue.id) {
-    return {
-      status: explicitId ? 'not_found' : 'no_active_issue',
-      ...(explicitId ? { requested_id: explicitId } : {}),
-      linked_issue: null,
-    };
-  }
-
-  // Implicit `--current` falls back to last-touched/closed issues in bd; only auto-link active work.
-  if (!explicitId) {
-    const st = String(rawIssue.status || '').toLowerCase();
-    if (st !== 'in_progress' && st !== 'hooked') {
-      return { status: 'no_active_issue', linked_issue: null };
-    }
-  }
-
-  return {
-    status: 'ok',
-    source: explicitId ? 'explicit' : 'current',
-    linked_issue: sanitizeBeadsIssue(rawIssue),
-  };
 }
 
 /**
@@ -2337,10 +2025,46 @@ function runCompilerChecks(repoDir, changedFiles, env) {
   return finalizeCompilerChecks(checks, inDiffDiagnostics, crossFileDiagnostics);
 }
 
-function computeRiskSummary(changedFiles, diffText, trivySecrets = [], compilerChecks = null) {
-  const sourceFiles = changedFiles.filter((f) => !f.risk_flags.includes('is_test_file') && !['markdown', 'json', 'other'].includes(f.language));
-  const testFiles = changedFiles.filter((f) => f.risk_flags.includes('is_test_file'));
-  const addedLines = diffText.split(/\r?\n/).filter((l) => l.startsWith('+') && !l.startsWith('+++')).join('\n');
+function extractModuleDir(relPath) {
+  const parts = normalizeRelPath(relPath).split('/').filter(Boolean);
+  if (parts.length <= 1) return '.';
+  if (parts.length >= 3 && /^(src|lib|app|apps|packages|crates|core|internal|cmd)$/i.test(parts[0])) {
+    return `${parts[0]}/${parts[1]}`;
+  }
+  return parts[0];
+}
+
+function countDiffAddedDeletedLines(diffText) {
+  let count = 0;
+  let inHunk = false;
+  for (const line of String(diffText || '').split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      inHunk = false;
+      continue;
+    }
+    if (line.startsWith('@@ ')) {
+      inHunk = true;
+      continue;
+    }
+    if (inHunk && (line.startsWith('+') || line.startsWith('-'))) {
+      count++;
+    }
+  }
+  return count;
+}
+
+export function computeRiskSummary(changedFiles, diffText, trivySecrets = [], compilerChecks = null) {
+  const sourceFiles = changedFiles.filter(
+    (f) => !(f.risk_flags || []).includes('is_test_file') && !['markdown', 'json', 'other'].includes(f.language)
+  );
+  const testFiles = changedFiles.filter((f) => (f.risk_flags || []).includes('is_test_file'));
+  const addedLines = String(diffText || '').split(/\r?\n/).filter((l) => l.startsWith('+') && !l.startsWith('+++')).join('\n');
+  const diffLinesCount = countDiffAddedDeletedLines(diffText);
+  const totalLinesChanged =
+    diffLinesCount > 0
+      ? diffLinesCount
+      : changedFiles.reduce((sum, f) => sum + (Number(f.additions) || 0) + (Number(f.deletions) || 0), 0);
+  const moduleDirs = new Set(sourceFiles.map((f) => extractModuleDir(f.path)));
 
   const signals = [];
   if (trivySecrets.length > 0) signals.push('hardcoded_secrets_detected');
@@ -2349,11 +2073,14 @@ function computeRiskSummary(changedFiles, diffText, trivySecrets = [], compilerC
   if (compilerChecks?.cross_file_diagnostics?.length > 0 || compilerChecks?.status === 'error') {
     signals.push('compiler_check_failed_or_cross_file_diagnostics');
   }
+  if (totalLinesChanged > 300) signals.push('large_diff');
+  if (changedFiles.length > 5) signals.push('many_files');
+  if (moduleDirs.size >= 3) signals.push('cross_module');
   if (changedFiles.length > 15) signals.push('large_scope_gt_15_files_audit_all_conflicts');
-  if (changedFiles.some((f) => f.risk_flags.includes('security_sensitive_path'))) signals.push('security_sensitive_files_touched');
-  if (changedFiles.some((f) => f.risk_flags.includes('dependency_manifest'))) signals.push('dependencies_changed');
-  if (changedFiles.some((f) => f.risk_flags.includes('iac_or_container'))) signals.push('iac_or_containers_changed');
-  if (changedFiles.some((f) => f.risk_flags.includes('sql_or_migration'))) signals.push('sql_or_migrations_changed');
+  if (changedFiles.some((f) => (f.risk_flags || []).includes('security_sensitive_path'))) signals.push('security_sensitive_files_touched');
+  if (changedFiles.some((f) => (f.risk_flags || []).includes('dependency_manifest'))) signals.push('dependencies_changed');
+  if (changedFiles.some((f) => (f.risk_flags || []).includes('iac_or_container'))) signals.push('iac_or_containers_changed');
+  if (changedFiles.some((f) => (f.risk_flags || []).includes('sql_or_migration'))) signals.push('sql_or_migrations_changed');
   if (sourceFiles.length > 0 && testFiles.length === 0) signals.push('source_changed_without_test_changes');
   if (/\b(mutex|lock|rwlock|semaphore|atomic|goroutine|thread|asyncio|promise\.all|concurrent|parallel|race)\b/i.test(addedLines)) {
     signals.push('concurrency_keywords_in_added_lines');
@@ -2364,6 +2091,8 @@ function computeRiskSummary(changedFiles, diffText, trivySecrets = [], compilerC
 
   return {
     total_changed_files: changedFiles.length,
+    total_lines_changed: totalLinesChanged,
+    modules_touched: moduleDirs.size,
     source_files_changed: sourceFiles.length,
     test_files_changed: testFiles.length,
     languages: [...new Set(changedFiles.map((f) => f.language))],
@@ -2432,29 +2161,23 @@ export function buildCompactStdoutSummary(fullReport, { budgetChars = STDOUT_BUD
     pre_existing_summary: og.pre_existing_summary || { total: 0, by_rule: {} },
   };
 
-  const beadsFull = fullReport.beads || { status: 'not_initialized', linked_issue: null };
-  const compactLinkedIssue = beadsFull.linked_issue
+  const compactSpec = fullReport.spec_context
     ? {
-        id: beadsFull.linked_issue.id,
-        title: truncateCodePoints(beadsFull.linked_issue.title || '', 160),
-        status: beadsFull.linked_issue.status,
-        priority: beadsFull.linked_issue.priority,
-        issue_type: beadsFull.linked_issue.issue_type,
-        labels: (beadsFull.linked_issue.labels || []).slice(0, 10),
-        description: truncateCodePoints(beadsFull.linked_issue.description || '', 400),
-        acceptance_criteria: truncateCodePoints(beadsFull.linked_issue.acceptance_criteria || '', 600),
-        ...(beadsFull.linked_issue.notes
-          ? { notes: truncateCodePoints(beadsFull.linked_issue.notes, 250) }
+        ...fullReport.spec_context,
+        ...(fullReport.spec_context.content
+          ? { content: truncateCodePoints(fullReport.spec_context.content, 1600) }
           : {}),
       }
     : null;
-  const compactBeads = {
-    status: beadsFull.status,
-    ...(beadsFull.source ? { source: beadsFull.source } : {}),
-    ...(beadsFull.requested_id ? { requested_id: beadsFull.requested_id } : {}),
-    ...(beadsFull.reason ? { reason: beadsFull.reason } : {}),
-    linked_issue: compactLinkedIssue,
-  };
+
+  const compactIssue = fullReport.issue_context
+    ? {
+        ...fullReport.issue_context,
+        ...(fullReport.issue_context.body
+          ? { body: truncateCodePoints(fullReport.issue_context.body, 800) }
+          : {}),
+      }
+    : null;
 
   const ccFull = fullReport.compiler_checks || { status: 'unavailable', checks: [], in_diff_diagnostics: [], cross_file_diagnostics: [], total_errors_in_diff: 0, total_warnings_in_diff: 0 };
   const compactCompilerChecks = {
@@ -2474,7 +2197,8 @@ export function buildCompactStdoutSummary(fullReport, { budgetChars = STDOUT_BUD
     full_report_path: fullReport.full_report_path,
     scope: compactScope,
     tools: compactTools,
-    beads: compactBeads,
+    ...(compactSpec ? { spec_context: compactSpec } : {}),
+    ...(compactIssue ? { issue_context: compactIssue } : {}),
     risk_summary: fullReport.risk_summary,
     compiler_checks: compactCompilerChecks,
     changed_files: fullReport.changed_files,
@@ -2505,19 +2229,12 @@ export function buildCompactStdoutSummary(fullReport, { budgetChars = STDOUT_BUD
       }
     },
     () => {
-      if (summary.beads?.linked_issue) {
-        const li = summary.beads.linked_issue;
-        summary.beads.linked_issue = {
-          id: li.id,
-          title: truncateCodePoints(li.title || '', 120),
-          status: li.status,
-          priority: li.priority,
-          issue_type: li.issue_type,
-          labels: (li.labels || []).slice(0, 5),
-          description: truncateCodePoints(li.description || '', 180),
-          acceptance_criteria: truncateCodePoints(li.acceptance_criteria || '', 240),
-          truncated: true,
-        };
+      if (summary.spec_context?.content) {
+        summary.spec_context.content = truncateCodePoints(summary.spec_context.content, 400);
+        summary.spec_context.truncated = true;
+      }
+      if (summary.issue_context?.body) {
+        summary.issue_context.body = truncateCodePoints(summary.issue_context.body, 250);
       }
     },
     () => {
@@ -2539,16 +2256,11 @@ export function buildCompactStdoutSummary(fullReport, { budgetChars = STDOUT_BUD
       summary.git_history_truncated = true;
     },
     () => {
-      if (summary.beads?.linked_issue) {
-        const li = summary.beads.linked_issue;
-        summary.beads.linked_issue = {
-          id: li.id,
-          title: truncateCodePoints(li.title || '', 100),
-          status: li.status,
-          priority: li.priority,
-          issue_type: li.issue_type,
-          note: 'see full_report_path',
-        };
+      if (summary.spec_context?.content) {
+        summary.spec_context = { status: summary.spec_context.status, path: summary.spec_context.path, note: 'see full_report_path' };
+      }
+      if (summary.issue_context?.body) {
+        summary.issue_context = { status: summary.issue_context.status, number: summary.issue_context.number, title: summary.issue_context.title, note: 'see full_report_path' };
       }
       const preEntries = Object.entries(summary.opengrep.pre_existing_summary?.by_rule || {});
       if (preEntries.length > 10) {
@@ -2643,16 +2355,6 @@ export function buildCompactStdoutSummary(fullReport, { budgetChars = STDOUT_BUD
         range: fullReport.scope.range,
       },
       tools: compactTools,
-      beads: {
-        status: compactBeads.status,
-        linked_issue: compactLinkedIssue
-          ? {
-              id: compactLinkedIssue.id,
-              title: truncateCodePoints(compactLinkedIssue.title || '', 100),
-              status: compactLinkedIssue.status,
-            }
-          : null,
-      },
       risk_summary: fullReport.risk_summary,
       opengrep: {
         status: compactOpengrep.status,
@@ -2694,19 +2396,14 @@ function main() {
   if (opts.help) {
     console.log(
       'Usage: node collect_review_context.mjs [--repo .] [--mode working|staged|branch|pr|range] ' +
-      '[--base main] [--range HEAD~2..HEAD] [--pr 42] [--issue <id>] [--out <path>] [--max-diff-chars 200000] ' +
-      '[--no-function-context] [--full-stdout] [--skip-opengrep] [--skip-trivy]'
+      '[--base main] [--range HEAD~2..HEAD] [--pr 42] [--spec <path>] [--issue <num>] [--out <path>] ' +
+      '[--max-diff-chars 200000] [--no-function-context] [--full-stdout] [--skip-opengrep] [--skip-trivy]'
     );
     process.exit(0);
   }
 
   const repoDir = path.resolve(opts.repo);
   const env = buildAugmentedEnv();
-
-  // Pure fs check: NEVER spawn `bd` if `.beads/` does not exist or fails safety preflight
-  const preBeadsRoot = findBeadsRoot(repoDir, findGitRootDir(repoDir));
-  const preBeadsSafe = Boolean(preBeadsRoot && auditBeadsDirSafe(preBeadsRoot).ok);
-  const bdBinFast = resolveTrustedExecutable('bd', env);
 
   const tools = {
     git: discoverTool('git', '--version', env),
@@ -2719,20 +2416,9 @@ function main() {
     difft: discoverTool('difft', '--version', env),
     cargo_nextest: discoverTool('cargo-nextest', '--version', env),
     sccache: discoverTool('sccache', '--version', env),
-    bd: preBeadsSafe
-      ? discoverTool('bd', '--version', buildSafeBeadsEnv(env, preBeadsRoot))
-      : { available: Boolean(bdBinFast), version: null, bin: bdBinFast },
   };
 
   const publicTools = stripToolBins(tools);
-
-  if (opts.issueExplicit || opts.issue !== null) {
-    const issueErr = validateIssueId(opts.issue);
-    if (issueErr) {
-      console.log(JSON.stringify({ ok: false, error: issueErr, repo: repoDir, tools: publicTools }, null, 2));
-      process.exit(1);
-    }
-  }
 
   const gitScope = collectGitScope(repoDir, opts, env, tools);
   if (!gitScope.isGitRepo || gitScope.error) {
@@ -2740,13 +2426,8 @@ function main() {
     process.exit(1);
   }
 
-  const beads = collectBeadsContext(
-    repoDir,
-    opts,
-    env,
-    tools.bd.available ? tools.bd.bin : null,
-    { gitRoot: gitScope.repoRoot }
-  );
+  const specContext = collectSpecContext(repoDir, opts.spec);
+  const issueContext = collectGhIssueContext(repoDir, opts.issue, env, tools.gh.available ? tools.gh.bin : null);
 
   const opengrep = opts.skipOpengrep
     ? {
@@ -2820,7 +2501,8 @@ function main() {
       diff_stat: gitScope.diffStat,
     },
     tools: publicTools,
-    beads,
+    ...(specContext ? { spec_context: specContext } : {}),
+    ...(issueContext ? { issue_context: issueContext } : {}),
     risk_summary: riskSummary,
     compiler_checks: compilerChecks,
     changed_files: gitScope.changedFiles,

@@ -7,10 +7,10 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  auditBeadsDirSafe,
-  buildAugmentedEnv,
   buildCompactStdoutSummary,
-  collectBeadsContext,
+  collectGhIssueContext,
+  collectSpecContext,
+  computeRiskSummary,
   detectLanguage,
   finalizeCompilerChecks,
   parseArgs,
@@ -21,9 +21,7 @@ import {
   parseTscOutput,
   partitionOpengrepFindings,
   redactSecretsInDiff,
-  resolveTrustedExecutable,
-  sanitizeBeadsIssue,
-  validateIssueId,
+  validateGhIssueNumber,
 } from './collect_review_context.mjs';
 
 const SCRIPT_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'collect_review_context.mjs');
@@ -48,162 +46,90 @@ describe('collect_review_context unit tests', () => {
     assert.equal(b.mode, 'working');
     assert.equal(b.functionContext, true);
     assert.equal(b.fullStdout, false);
+    assert.equal(b.spec, null);
     assert.equal(b.issue, null);
-    assert.equal(b.issueExplicit, false);
 
-    const c = parseArgs(['node', 'script', '--issue', 'proj-abc.1']);
-    assert.equal(c.issue, 'proj-abc.1');
-    assert.equal(c.issueExplicit, true);
-
-    const d = parseArgs(['node', 'script', '--issue']);
-    assert.equal(d.issue, '');
-    assert.equal(d.issueExplicit, true);
+    const c = parseArgs(['node', 'script', '--spec', 'docs/specs/auth.md', '--issue', '42']);
+    assert.equal(c.spec, 'docs/specs/auth.md');
+    assert.equal(c.issue, '42');
   });
 
-  it('validateIssueId accepts valid Beads IDs and rejects flag injection / illegal chars', () => {
-    assert.equal(validateIssueId('proj-abc'), null);
-    assert.equal(validateIssueId('proj-abc.1.2'), null);
-    assert.equal(validateIssueId('A_1-b.2'), null);
-
-    assert.match(validateIssueId('--help') || '', /flag injection/i);
-    assert.match(validateIssueId('-x') || '', /flag injection/i);
-    assert.notEqual(validateIssueId(''), null);
-    assert.notEqual(validateIssueId('proj abc'), null);
-    assert.notEqual(validateIssueId('proj\nabc'), null);
-    assert.notEqual(validateIssueId('proj..abc'), null);
-    assert.notEqual(validateIssueId('a'.repeat(65)), null);
+  it('validateGhIssueNumber accepts positive integers and rejects flag injection / invalid values', () => {
+    assert.equal(validateGhIssueNumber('42'), null);
+    assert.equal(validateGhIssueNumber('1'), null);
+    assert.match(validateGhIssueNumber('--help') || '', /flag injection/i);
+    assert.notEqual(validateGhIssueNumber('abc'), null);
+    assert.notEqual(validateGhIssueNumber(''), null);
   });
 
-  it('collectBeadsContext fast-paths without spawning bd when .beads is absent', () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crc-nobeads-'));
+  it('collectSpecContext reads bounded repo spec, redacts secrets, and rejects outside traversal', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crc-spec-'));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crc-spec-out-'));
     try {
-      // Pass a deliberately bogus exe path: if bd were spawned it would error instead of returning not_initialized
-      const res = collectBeadsContext(tmpDir, { issue: null, issueExplicit: false }, process.env, 'C:\\nonexistent\\bd.exe');
-      assert.deepEqual(res, { status: 'not_initialized', linked_issue: null });
-    } finally {
-      rmDirSafe(tmpDir);
-    }
-  });
-
-  it('auditBeadsDirSafe rejects redirect, server mode, external/UNC paths, unsafe config.yaml, and internal junctions', () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crc-beads-sec-'));
-    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crc-beads-out-'));
-    try {
-      const beadsDir = path.join(tmpDir, '.beads');
-      fs.mkdirSync(beadsDir, { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, 'docs', 'specs'), { recursive: true });
       fs.writeFileSync(
-        path.join(beadsDir, 'metadata.json'),
-        JSON.stringify({ database: 'dolt', backend: 'dolt', dolt_mode: 'embedded', dolt_database: 'ok' }),
+        path.join(tmpDir, 'docs', 'specs', 'feat.md'),
+        '# Spec\nAcceptance: must reject AKIAIOSFODNN7EXAMPLE\n',
         'utf8'
       );
-      fs.writeFileSync(path.join(beadsDir, 'config.yaml'), '# comment only\nissue-prefix: "ok"\n', 'utf8');
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, true);
+      const outsideFile = path.join(outsideDir, 'secret.md');
+      fs.writeFileSync(outsideFile, 'outside', 'utf8');
 
-      // 1. .beads/redirect rejected
-      fs.writeFileSync(path.join(beadsDir, 'redirect'), outsideDir, 'utf8');
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, false);
-      fs.unlinkSync(path.join(beadsDir, 'redirect'));
+      const okRes = collectSpecContext(tmpDir, 'docs/specs/feat.md');
+      assert.equal(okRes.status, 'ok');
+      assert.equal(okRes.path, 'docs/specs/feat.md');
+      assert.ok(!okRes.content.includes('AKIAIOSFODNN7EXAMPLE'));
+      assert.ok(okRes.content.includes('[REDACTED_SECRET]'));
 
-      // 2. .beads/dolt-server.port rejected
-      fs.writeFileSync(path.join(beadsDir, 'dolt-server.port'), '3307', 'utf8');
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, false);
-      fs.unlinkSync(path.join(beadsDir, 'dolt-server.port'));
-
-      // 3. metadata.json dolt_mode: server / dolt_server_host (lowercase AND Go case-folding uppercase / non-ASCII) rejected
-      fs.writeFileSync(
-        path.join(beadsDir, 'metadata.json'),
-        JSON.stringify({ database: 'dolt', dolt_mode: 'server', dolt_server_host: '127.0.0.1', dolt_server_port: 3307 }),
-        'utf8'
-      );
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, false);
-
-      fs.writeFileSync(
-        path.join(beadsDir, 'metadata.json'),
-        JSON.stringify({ database: 'dolt', DOLT_MODE: 'server', DOLT_SERVER_HOST: '127.0.0.1', DOLT_SERVER_PORT: 3307 }),
-        'utf8'
-      );
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, false);
-
-      fs.writeFileSync(
-        path.join(beadsDir, 'metadata.json'),
-        JSON.stringify({ database: 'dolt', ['dolt_\u017ferver_host']: '127.0.0.1' }),
-        'utf8'
-      );
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, false);
-
-      // 4. metadata.json external dolt_data_dir and UNC path rejected
-      fs.writeFileSync(
-        path.join(beadsDir, 'metadata.json'),
-        JSON.stringify({ database: 'dolt', dolt_mode: 'embedded', dolt_data_dir: outsideDir }),
-        'utf8'
-      );
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, false);
-
-      fs.writeFileSync(
-        path.join(beadsDir, 'metadata.json'),
-        JSON.stringify({ database: 'dolt', dolt_mode: 'embedded', dolt_data_dir: '\\\\attacker.example\\share\\.beads' }),
-        'utf8'
-      );
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, false);
-
-      // Restore valid metadata.json
-      fs.writeFileSync(
-        path.join(beadsDir, 'metadata.json'),
-        JSON.stringify({ database: 'dolt', backend: 'dolt', dolt_mode: 'embedded' }),
-        'utf8'
-      );
-
-      // 5. config.yaml repos / dotted dolt.host / quoted server / UNC / traversal rejected
-      fs.writeFileSync(path.join(beadsDir, 'config.yaml'), 'repos:\n  additional:\n    - ~/victim\n', 'utf8');
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, false);
-      fs.writeFileSync(path.join(beadsDir, 'config.yaml'), '"dolt.host": "127.0.0.1"\n', 'utf8');
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, false);
-      fs.writeFileSync(path.join(beadsDir, 'config.yaml'), '# clean\n', 'utf8');
-
-      // 6. Internal junction inside .beads/ rejected
-      const juncPath = path.join(beadsDir, 'embeddeddolt');
-      fs.symlinkSync(outsideDir, juncPath, process.platform === 'win32' ? 'junction' : 'dir');
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, false);
-      fs.rmSync(juncPath, { recursive: true, force: true });
-
-      assert.equal(auditBeadsDirSafe(tmpDir).ok, true);
+      const relOutside = path.relative(tmpDir, outsideFile);
+      const travRes = collectSpecContext(tmpDir, relOutside);
+      assert.equal(travRes.status, 'error');
+      assert.match(travRes.reason, /inside repository root/i);
     } finally {
       rmDirSafe(tmpDir);
       rmDirSafe(outsideDir);
     }
   });
 
-  it('sanitizeBeadsIssue redacts long PEM private keys, boundary-straddling tokens, and secrets in labels before truncating', () => {
-    const longPem =
-      '-----BEGIN RSA PRIVATE KEY-----\n' +
-      'MIIEowIBAAKCAQEA0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL\n'.repeat(28) +
-      '-----END RSA PRIVATE KEY-----';
-    assert.ok(longPem.length > 1600);
+  it('collectGhIssueContext degrades cleanly when gh CLI is unavailable', () => {
+    const res = collectGhIssueContext(process.cwd(), '123', process.env, null);
+    assert.equal(res.status, 'unavailable');
+    assert.equal(res.number, 123);
+    assert.match(res.note, /ignored/i);
+  });
 
-    const straddlingToken = 'x'.repeat(1190) + 'ghp_1234567890abcdefghijklmnop123456';
-    const partialPem = 'Prefix text\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj';
+  it('computeRiskSummary detects large_diff, many_files, and cross_module signals', () => {
+    const smallDiff = [
+      'diff --git a/src/a.ts b/src/a.ts',
+      '@@ -1,1 +1,2 @@',
+      '+export const x = 1;',
+    ].join('\n');
+    const small = computeRiskSummary(
+      [{ path: 'src/a.ts', language: 'typescript', risk_flags: [] }],
+      smallDiff
+    );
+    assert.ok(!small.signals.includes('large_diff'));
+    assert.ok(!small.signals.includes('many_files'));
+    assert.ok(!small.signals.includes('cross_module'));
 
-    const sanitized = sanitizeBeadsIssue({
-      id: 'proj-sec1',
-      title: 'Rotate AKIAIOSFODNN7EXAMPLE key',
-      status: 'in_progress',
-      priority: 1,
-      issue_type: 'task',
-      labels: ['security', 'ghp_999988887777666655554444'],
-      description: `Leak:\n${longPem}\nAfter key`,
-      acceptance_criteria: straddlingToken,
-      notes: partialPem,
-    });
-
-    assert.ok(!sanitized.title.includes('AKIAIOSFODNN7EXAMPLE'));
-    assert.ok(!sanitized.description.includes('MIIEowIBAAKCAQEA'));
-    assert.ok(sanitized.description.includes('[REDACTED_SECRET]'));
-    assert.ok(!sanitized.acceptance_criteria.includes('ghp_1234567890'));
-    assert.ok(sanitized.acceptance_criteria.length <= 1200);
-    assert.ok(!sanitized.notes.includes('MIIEvQIBADANBgk'));
-    assert.ok(sanitized.notes.includes('[REDACTED_SECRET]'));
-    assert.ok(!sanitized.labels.some((l) => l.includes('ghp_999988')));
-    assert.ok(sanitized.labels.includes('[REDACTED_SECRET]'));
+    const bigDiffLines = Array.from({ length: 305 }, (_, i) => `+const v${i} = ${i};`).join('\n');
+    const bigDiff = `diff --git a/src/auth/a.ts b/src/auth/a.ts\n@@ -1,0 +1,305 @@\n${bigDiffLines}`;
+    const big = computeRiskSummary(
+      [
+        { path: 'src/auth/a.ts', language: 'typescript', risk_flags: [] },
+        { path: 'src/billing/b.ts', language: 'typescript', risk_flags: [] },
+        { path: 'src/api/c.ts', language: 'typescript', risk_flags: [] },
+        { path: 'src/api/d.ts', language: 'typescript', risk_flags: [] },
+        { path: 'src/api/e.ts', language: 'typescript', risk_flags: [] },
+        { path: 'src/api/e.test.ts', language: 'typescript', risk_flags: ['is_test_file'] },
+      ],
+      bigDiff
+    );
+    assert.equal(big.total_lines_changed, 305);
+    assert.equal(big.modules_touched, 3);
+    assert.ok(big.signals.includes('large_diff'));
+    assert.ok(big.signals.includes('many_files'));
+    assert.ok(big.signals.includes('cross_module'));
   });
 
   it('parseChangedLineRanges accurately parses -U0 hunks and ignores -W context lines', () => {
@@ -378,23 +304,14 @@ describe('collect_review_context unit tests', () => {
       ok: true,
       full_report_path: 'C:\\Temp\\reviewer-context-test.json',
       scope: { repo: 'D:\\repo', mode: 'range', branch: 'main', head: 'abc1234', range: 'HEAD~2..HEAD', diff_stat: '200 files changed' },
-      tools: { git: { available: true }, ctags: { available: true }, bd: { available: true } },
-      beads: {
+      tools: { git: { available: true }, ctags: { available: true } },
+      spec_context: {
         status: 'ok',
-        source: 'current',
-        linked_issue: {
-          id: 'proj-big1',
-          title: 'Large issue title '.repeat(10),
-          status: 'in_progress',
-          priority: 1,
-          issue_type: 'task',
-          labels: Array.from({ length: 15 }, (_, i) => `label-${i}`),
-          description: 'D'.repeat(1200),
-          acceptance_criteria: 'A'.repeat(1200),
-          notes: 'N'.repeat(600),
-        },
+        path: 'docs/specs/big.md',
+        truncated: false,
+        content: 'Spec content '.repeat(200),
       },
-      risk_summary: { total_changed_files: 200, source_files_changed: 200, test_files_changed: 0, languages: ['rust'], signals: [] },
+      risk_summary: { total_changed_files: 200, total_lines_changed: 12000, modules_touched: 5, source_files_changed: 200, test_files_changed: 0, languages: ['rust'], signals: ['large_diff', 'many_files', 'cross_module'] },
       changed_files: manyFiles,
       git_history: Object.fromEntries(manyFiles.slice(0, 15).map((f) => [f.path, ['abc123 commit']])),
       opengrep: {
@@ -522,12 +439,21 @@ describe('collect_review_context CLI integration on synthetic git repo', () => {
         [SCRIPT_PATH, '--repo', tmpDir, '--range', 'HEAD~1..HEAD', '--issue', '--help', '--skip-opengrep', '--skip-trivy'],
         { encoding: 'utf8', shell: false }
       );
-      assert.notEqual(resBadIssue.status, 0);
-      assert.match(JSON.parse(resBadIssue.stdout).error, /flag injection/i);
+      assert.equal(resBadIssue.status, 0);
+      assert.equal(JSON.parse(resBadIssue.stdout).issue_context.status, 'error');
 
-      // Verify beads status is not_initialized when .beads/ is absent
-      assert.equal(summary.beads.status, 'not_initialized');
-      assert.equal(summary.beads.linked_issue, null);
+      // Verify --spec attaches offline spec_context cleanly
+      fs.mkdirSync(path.join(tmpDir, 'docs', 'specs'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, 'docs', 'specs', 'order.md'), '# Order Spec\nDouble order total.\n', 'utf8');
+      const resSpec = spawnSync(
+        process.execPath,
+        [SCRIPT_PATH, '--repo', tmpDir, '--range', 'HEAD~1..HEAD', '--spec', 'docs/specs/order.md', '--out', outFile, '--skip-opengrep', '--skip-trivy'],
+        { encoding: 'utf8', shell: false }
+      );
+      assert.equal(resSpec.status, 0, resSpec.stderr);
+      const specSummary = JSON.parse(resSpec.stdout);
+      assert.equal(specSummary.spec_context.status, 'ok');
+      assert.match(specSummary.spec_context.content, /Double order total/);
 
       // 4. Plant decoy git.exe in repoDir -> trusted PATH resolution prevents CWD binary hijacking
       fs.writeFileSync(path.join(tmpDir, 'git.exe'), 'not a real exe', 'utf8');
@@ -549,164 +475,6 @@ describe('collect_review_context CLI integration on synthetic git repo', () => {
       );
       assert.notEqual(resUnsafe.status, 0);
       assert.match(JSON.parse(resUnsafe.stdout).error, /safety preflight/i);
-    } finally {
-      rmDirSafe(tmpDir);
-    }
-  });
-
-  it('collects read-only Beads context (--current and explicit --issue), redacts inline secrets, keeps stealth git status clean, and obeys <= 14500 stdout budget', (t) => {
-    const env = buildAugmentedEnv();
-    const bdExe = resolveTrustedExecutable('bd', env);
-    if (!bdExe) {
-      t.skip('bd CLI not installed on this machine');
-      return;
-    }
-
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crc-beads-'));
-    const outCurrent = path.join(tmpDir, 'out-current.json');
-    const outExplicit = path.join(tmpDir, 'out-explicit.json');
-    try {
-      const git = (args) => {
-        const r = spawnSync('git', args, { cwd: tmpDir, env, encoding: 'utf8', shell: false });
-        assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
-        return r.stdout;
-      };
-      const bd = (args) => {
-        const r = spawnSync(bdExe, args, { cwd: tmpDir, env, encoding: 'utf8', shell: false });
-        assert.equal(r.status, 0, `bd ${args.join(' ')} failed: ${r.stdout} ${r.stderr}`);
-        return r.stdout;
-      };
-
-      git(['init']);
-      git(['config', 'user.email', 'test@example.com']);
-      git(['config', 'user.name', 'Test']);
-      fs.writeFileSync(path.join(tmpDir, 'app.js'), 'export const x = 1;\n', 'utf8');
-      git(['add', 'app.js']);
-      git(['commit', '-m', 'initial']);
-      fs.writeFileSync(path.join(tmpDir, 'app.js'), 'export const x = 2;\n', 'utf8');
-      git(['add', 'app.js']);
-      git(['commit', '-m', 'update x']);
-
-      // Stealth init (must not dirty git status)
-      bd(['init', '--stealth', '--skip-agents', '--skip-hooks', '--non-interactive', '--init-if-missing', '-p', 'tst', '-q']);
-
-      const issue1 = JSON.parse(
-        bd([
-          'create',
-          '--title',
-          'Claimed feature task',
-          '--description',
-          'Implement feature safely. Do not leak AKIAIOSFODNN7EXAMPLE in output.',
-          '--acceptance',
-          'Unit tests pass and stdout stays under 14500 chars',
-          '--notes',
-          'Follow-up note with ghp_1234567890abcdefghijklmnop',
-          '--labels',
-          'review,security',
-          '--type',
-          'feature',
-          '--priority',
-          '1',
-          '--json',
-        ])
-      );
-      const issue2 = JSON.parse(
-        bd([
-          'create',
-          '--title',
-          'Secondary explicit issue',
-          '--description',
-          'Explicit lookup target',
-          '--acceptance',
-          'Explicit acceptance criteria verified',
-          '--type',
-          'bug',
-          '--priority',
-          '2',
-          '--json',
-        ])
-      );
-      bd(['update', issue1.id, '--claim', '--json']);
-
-      // 1. Auto-detect claimed --current issue
-      const resCur = spawnSync(
-        process.execPath,
-        [SCRIPT_PATH, '--repo', tmpDir, '--range', 'HEAD~1..HEAD', '--out', outCurrent, '--skip-opengrep', '--skip-trivy'],
-        { encoding: 'utf8', shell: false }
-      );
-      assert.equal(resCur.status, 0, resCur.stderr);
-      assert.ok(resCur.stdout.trim().length <= 14500, `Expected <= 14500 chars, got ${resCur.stdout.trim().length}`);
-      const curSummary = JSON.parse(resCur.stdout);
-      assert.equal(curSummary.ok, true);
-      assert.equal(curSummary.tools.bd, true);
-      assert.equal(curSummary.beads.status, 'ok');
-      assert.equal(curSummary.beads.source, 'current');
-      assert.equal(curSummary.beads.linked_issue.id, issue1.id);
-      assert.equal(curSummary.beads.linked_issue.title, 'Claimed feature task');
-      assert.equal(curSummary.beads.linked_issue.status, 'in_progress');
-      assert.match(curSummary.beads.linked_issue.acceptance_criteria, /Unit tests pass/);
-      assert.ok(!curSummary.beads.linked_issue.description.includes('AKIAIOSFODNN7EXAMPLE'));
-      assert.ok(curSummary.beads.linked_issue.description.includes('[REDACTED_SECRET]'));
-
-      const fullCur = JSON.parse(fs.readFileSync(outCurrent, 'utf8'));
-      assert.equal(fullCur.beads.linked_issue.id, issue1.id);
-      assert.ok(!fullCur.beads.linked_issue.notes.includes('ghp_1234567890abcdefghijklmnop'));
-      assert.ok(fullCur.beads.linked_issue.notes.includes('[REDACTED_SECRET]'));
-      assert.deepEqual(fullCur.beads.linked_issue.labels.sort(), ['review', 'security']);
-
-      // 2. Explicit --issue <id> override
-      const resExp = spawnSync(
-        process.execPath,
-        [SCRIPT_PATH, '--repo', tmpDir, '--range', 'HEAD~1..HEAD', '--issue', issue2.id, '--out', outExplicit, '--skip-opengrep', '--skip-trivy'],
-        { encoding: 'utf8', shell: false }
-      );
-      assert.equal(resExp.status, 0, resExp.stderr);
-      assert.ok(resExp.stdout.trim().length <= 14500);
-      const expSummary = JSON.parse(resExp.stdout);
-      assert.equal(expSummary.beads.status, 'ok');
-      assert.equal(expSummary.beads.source, 'explicit');
-      assert.equal(expSummary.beads.linked_issue.id, issue2.id);
-      assert.equal(expSummary.beads.linked_issue.acceptance_criteria, 'Explicit acceptance criteria verified');
-
-      // 3. Inherited BEADS_DIR pointing elsewhere must NOT hijack local repo Beads lookup
-      const poisonedEnv = { ...process.env, BEADS_DIR: path.join(os.tmpdir(), 'nonexistent-beads-dir') };
-      const resEnvIsolated = spawnSync(
-        process.execPath,
-        [SCRIPT_PATH, '--repo', tmpDir, '--range', 'HEAD~1..HEAD', '--out', outCurrent, '--skip-opengrep', '--skip-trivy'],
-        { env: poisonedEnv, encoding: 'utf8', shell: false }
-      );
-      assert.equal(resEnvIsolated.status, 0, resEnvIsolated.stderr);
-      assert.equal(JSON.parse(resEnvIsolated.stdout).beads.linked_issue.id, issue1.id);
-
-      // 4. Closing the claimed issue causes implicit --current to return no_active_issue (does NOT link closed work),
-      //    while explicit --issue <id> still resolves the closed issue.
-      bd(['close', issue1.id, '--json']);
-      const resClosedCur = spawnSync(
-        process.execPath,
-        [SCRIPT_PATH, '--repo', tmpDir, '--range', 'HEAD~1..HEAD', '--out', outCurrent, '--skip-opengrep', '--skip-trivy'],
-        { encoding: 'utf8', shell: false }
-      );
-      assert.equal(resClosedCur.status, 0, resClosedCur.stderr);
-      const closedCurSummary = JSON.parse(resClosedCur.stdout);
-      assert.equal(closedCurSummary.beads.status, 'no_active_issue');
-      assert.equal(closedCurSummary.beads.linked_issue, null);
-
-      const resClosedExp = spawnSync(
-        process.execPath,
-        [SCRIPT_PATH, '--repo', tmpDir, '--range', 'HEAD~1..HEAD', '--issue', issue1.id, '--out', outExplicit, '--skip-opengrep', '--skip-trivy'],
-        { encoding: 'utf8', shell: false }
-      );
-      assert.equal(resClosedExp.status, 0, resClosedExp.stderr);
-      const closedExpSummary = JSON.parse(resClosedExp.stdout);
-      assert.equal(closedExpSummary.beads.status, 'ok');
-      assert.equal(closedExpSummary.beads.linked_issue.id, issue1.id);
-      assert.equal(closedExpSummary.beads.linked_issue.status, 'closed');
-
-      // Remove out files from tmpDir before verifying stealth git status is completely clean
-      fs.unlinkSync(outCurrent);
-      fs.unlinkSync(outExplicit);
-      const porcelain = git(['status', '--porcelain']).trim();
-      assert.equal(porcelain, '', `Expected clean stealth git status, got: ${porcelain}`);
     } finally {
       rmDirSafe(tmpDir);
     }
