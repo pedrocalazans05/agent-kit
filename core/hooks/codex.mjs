@@ -1,27 +1,30 @@
 import fs from 'node:fs';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { buildSnapshotMessage, resolveTargetDir } from './session_start.mjs';
 
-const raw = fs.readFileSync(0, 'utf8').trim();
-const p = raw ? JSON.parse(raw) : {};
-if (p.hook_event_name !== 'SessionStart') {
+let raw = '';
+try {
+  raw = fs.readFileSync(0, 'utf8').replace(/^\uFEFF/, '');
+} catch {
+  raw = '';
+}
+
+let p = {};
+try {
+  p = raw.trim() ? JSON.parse(raw) : {};
+} catch {
   console.log('{}');
   process.exit(0);
 }
 
-const file = fileURLToPath(new URL('./session_start.mjs', import.meta.url));
-const r = spawnSync(process.execPath, [file], {
-  input: JSON.stringify({ cwd: p.cwd }),
-  encoding: 'utf8',
-  timeout: 5000,
-  windowsHide: true,
-});
-if (r.status !== 0) process.exit(1);
+if (!p || typeof p !== 'object' || Array.isArray(p) || p.hook_event_name !== 'SessionStart') {
+  console.log('{}');
+  process.exit(0);
+}
 
-const out = JSON.parse(r.stdout || '{}');
-const message = out.injectSteps?.[0]?.systemMessage?.systemMessage;
+const targetDir = resolveTargetDir(p);
+const message = targetDir ? buildSnapshotMessage(targetDir) : null;
 console.log(
   JSON.stringify(
-    message ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: message } } : {}
-  )
+    message ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: message } } : {},
+  ),
 );

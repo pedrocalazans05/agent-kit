@@ -40,6 +40,17 @@ describe('lsp-ctl stateless ctags CLI tests', () => {
     assert.deepEqual(s.positional, ['foo.ts', 'MyClass.run']);
     assert.equal(s.flags.context, 2);
     assert.equal(s.flags.maxLines, 80);
+
+    // Reject unknown flags and missing numeric option values cleanly while honoring -- end-of-options
+    assert.throws(() => parseCliArgs(['node', 'lsp-ctl', 'outline', '--bogus', 'foo.ts']), /Unknown option: --bogus/);
+    assert.throws(() => parseCliArgs(['node', 'lsp-ctl', 'outline', 'foo.ts', '--limit']), /--limit requires a numeric value/);
+    assert.throws(() => parseCliArgs(['node', 'lsp-ctl', 'outline', 'foo.ts', '--limit', '--json']), /--limit requires a numeric value/);
+    assert.throws(() => parseCliArgs(['node', 'lsp-ctl', 'snippet', 'foo.ts', 'fn', '--max-lines', '0']), /--max-lines requires a valid number/);
+    const dashFile = parseCliArgs(['node', 'lsp-ctl', 'outline', '--', '-weird.ts']);
+    assert.deepEqual(dashFile.positional, ['-weird.ts']);
+    const cliBadFlag = runCli(['outline', '--bogus', 'foo.ts']);
+    assert.notEqual(cliBadFlag.status, 0);
+    assert.match(cliBadFlag.stderr, /Unknown option: --bogus/);
   });
 
   it('buildCtagsSearchDirs ignores relative paths and resolveCtagsExe rejects .cmd shims on Windows', () => {

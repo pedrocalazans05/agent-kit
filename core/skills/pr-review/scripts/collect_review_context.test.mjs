@@ -9,12 +9,15 @@ import { fileURLToPath } from 'node:url';
 import {
   buildCompactStdoutSummary,
   classifyCiConfigFiles,
+  classifyRiskFlags,
   collectGhIssueContext,
   collectSpecContext,
   computeRiskSummary,
+  createChangedFileMatcher,
   detectLanguage,
   finalizeCompilerChecks,
   isOxlintMissingTypeAwareBackend,
+  mergeDiffLineSecrets,
   parseActionlintJson,
   parseArgs,
   parseBiomeOutput,
@@ -58,9 +61,40 @@ describe('collect_review_context unit tests', () => {
     assert.equal(b.spec, null);
     assert.equal(b.issue, null);
 
-    const c = parseArgs(['node', 'script', '--spec', 'docs/specs/auth.md', '--issue', '42']);
+    const c = parseArgs(['node', 'script', '--spec', 'docs/specs/auth.md', '--issue', '42', '--max-diff-chars', '0']);
     assert.equal(c.spec, 'docs/specs/auth.md');
     assert.equal(c.issue, '42');
+    assert.equal(c.maxDiffChars, 0);
+  });
+
+  it('classifyRiskFlags, mergeDiffLineSecrets, and createChangedFileMatcher handle CI files, mixed file+diff secrets, and exact path boundaries', () => {
+    assert.ok(classifyRiskFlags('.github/actions/setup/action.yml').includes('iac_or_container'));
+    assert.ok(classifyRiskFlags('.github/dependabot.yml').includes('iac_or_container'));
+
+    // File secret + different deleted diff secret must both survive; covered file secret must not duplicate
+    const mergedSecrets = mergeDiffLineSecrets(
+      [{ target: 'a.js', rule_id: 'aws-access-key-id', start_line: 1 }],
+      [
+        { rule_id: 'aws-access-key-id', start_line: 4 },
+        { rule_id: 'github-pat', start_line: 9 },
+      ],
+    );
+    assert.equal(mergedSecrets.length, 2);
+    assert.equal(mergedSecrets[0].target, 'a.js');
+    assert.equal(mergedSecrets[1].target, '<diff>');
+    assert.equal(mergedSecrets[1].rule_id, 'github-pat');
+
+    // Exact relative path matching prevents substring false positives (a.ts vs src/data.ts, index.ts vs src/other/index.ts)
+    const repoRoot = path.resolve('C:/fake-repo');
+    const matcher = createChangedFileMatcher(repoRoot, [
+      { path: 'a.ts', status: 'M' },
+      { path: 'index.ts', status: 'M' },
+    ]);
+    assert.equal(matcher('a.ts'), true);
+    assert.equal(matcher('./index.ts'), true);
+    assert.equal(matcher(path.join(repoRoot, 'a.ts')), true);
+    assert.equal(matcher('src/data.ts'), false);
+    assert.equal(matcher('src/other/index.ts'), false);
   });
 
   it('validateGhIssueNumber accepts positive integers and rejects flag injection / invalid values', () => {
@@ -766,12 +800,41 @@ process.exit(1);
       );
       assert.equal(preRes.status, 0, preRes.stderr);
       const preCc = JSON.parse(preRes.stdout).compiler_checks;
+      const preTools = (preCc.checks || []).map((c) => c.tool);
+      assert.ok(!preTools.includes('biome check'), 'biome check must not run in repos without biome.json(c)');
       const preKnip = (preCc.checks || []).find((c) => c.tool === 'knip');
       assert.ok(preKnip, 'knip should run when JS file changes');
       assert.equal(preKnip.ok, true);
       assert.equal(preKnip.in_diff_count, 0);
       assert.equal(preKnip.pre_existing_count, 3);
       assert.equal((preCc.in_diff_diagnostics || []).filter((d) => d.tool === 'knip').length, 0);
+
+      // 2b. Running collector with --repo pointing at a subdirectory must resolve scope.repo, changed files, and --spec against git repoRoot
+      const subDir = path.join(tmpDir, 'nested', 'pkg');
+      fs.mkdirSync(subDir, { recursive: true });
+      const subRes = spawnSync(
+        process.execPath,
+        [SCRIPT_PATH, '--repo', subDir, '--mode', 'working', '--spec', 'README.md', '--skip-opengrep', '--skip-trivy', '--skip-compiler-check'],
+        { encoding: 'utf8', shell: false, timeout: 30000 },
+      );
+      assert.equal(subRes.status, 0, subRes.stderr);
+      const subSummary = JSON.parse(subRes.stdout);
+      assert.equal(path.resolve(subSummary.scope.repo).toLowerCase(), path.resolve(tmpDir).toLowerCase());
+      assert.equal(path.resolve(subSummary.scope.requested_repo).toLowerCase(), path.resolve(subDir).toLowerCase());
+      assert.equal(subSummary.spec_context?.status, 'ok');
+      assert.equal(subSummary.spec_context?.path, 'README.md');
+      const idxEntry = (subSummary.changed_files || []).find((f) => f.path === 'index.js');
+      assert.equal(idxEntry?.exists, true, '--repo <subdir> must resolve changed files against git repoRoot');
+
+      const subRelSpecRes = spawnSync(
+        process.execPath,
+        [SCRIPT_PATH, '--repo', subDir, '--mode', 'working', '--spec', '../../README.md', '--skip-opengrep', '--skip-trivy', '--skip-compiler-check'],
+        { encoding: 'utf8', shell: false, timeout: 30000 },
+      );
+      assert.equal(subRelSpecRes.status, 0, subRelSpecRes.stderr);
+      const subRelSummary = JSON.parse(subRelSpecRes.stdout);
+      assert.equal(subRelSummary.spec_context?.status, 'ok');
+      assert.equal(subRelSummary.spec_context?.path, 'README.md');
 
       // 3. JS diff introducing dead export in changed file: knip surfaces it in in_diff_diagnostics
       fs.writeFileSync(path.join(tmpDir, 'index.js'), 'export const a = 2;\nexport const deadInDiff = 3;\n', 'utf8');

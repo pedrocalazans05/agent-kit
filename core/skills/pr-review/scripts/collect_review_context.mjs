@@ -119,7 +119,10 @@ export function parseArgs(argv) {
     else if (arg === '--spec' && argv[i + 1]) opts.spec = argv[++i];
     else if (arg === '--issue' && argv[i + 1]) opts.issue = argv[++i];
     else if (arg === '--out' && argv[i + 1]) opts.out = argv[++i];
-    else if (arg === '--max-diff-chars' && argv[i + 1]) opts.maxDiffChars = Number(argv[++i]) || 200000;
+    else if (arg === '--max-diff-chars' && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n) && n >= 0) opts.maxDiffChars = Math.floor(n);
+    }
     else if (arg === '--no-function-context') opts.functionContext = false;
     else if (arg === '--full-stdout') opts.fullStdout = true;
     else if (arg === '--skip-opengrep') opts.skipOpengrep = true;
@@ -163,22 +166,33 @@ function dirHasExe(dirPath) {
   }
 }
 
+function getEnvVarCI(env, key) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(env, key) && env[key] !== undefined) return env[key];
+  const target = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && v !== undefined) return v;
+  }
+  return undefined;
+}
+
 export function buildAugmentedEnv(baseEnv = process.env) {
   const env = { ...baseEnv };
   const sep = process.platform === 'win32' ? ';' : ':';
-  const existing = (env.Path || env.PATH || '').split(sep).filter(Boolean);
+  const existing = (getEnvVarCI(env, 'PATH') || '').split(sep).filter(Boolean);
   const extra = [...KNOWN_TOOL_DIRS];
 
-  const userProfile = env.USERPROFILE || env.HOME;
+  const userProfile = getEnvVarCI(env, 'USERPROFILE') || getEnvVarCI(env, 'HOME');
   if (userProfile) {
     extra.push(path.join(userProfile, '.cargo', 'bin'));
   }
-  if (process.platform === 'win32' && env.APPDATA) {
-    extra.push(path.join(env.APPDATA, 'npm'));
+  const appData = getEnvVarCI(env, 'APPDATA');
+  if (process.platform === 'win32' && appData) {
+    extra.push(path.join(appData, 'npm'));
   }
 
   // Discover WinGet Links and Package directories (including 1-level nested binary subdirs)
-  const localAppData = env.LOCALAPPDATA;
+  const localAppData = getEnvVarCI(env, 'LOCALAPPDATA');
   if (localAppData) {
     const wingetLinks = path.join(localAppData, 'Microsoft', 'WinGet', 'Links');
     if (fs.existsSync(wingetLinks)) extra.push(wingetLinks);
@@ -300,6 +314,11 @@ function discoverTool(cmdName, versionArg, env) {
   };
 }
 
+function discoverToolFast(cmdName, env) {
+  const bin = resolveTrustedExecutable(cmdName, env);
+  return { available: Boolean(bin), version: null, bin };
+}
+
 function isRegularNonSymlinkFile(absPath) {
   try {
     return fs.lstatSync(absPath).isFile();
@@ -393,7 +412,7 @@ function auditGitConfigRecursive(gitExe, env, configPath, gitDir, repoRoot, dept
     const keyLower = (nl === -1 ? entry : entry.slice(0, nl)).toLowerCase();
     const val = nl === -1 ? '' : entry.slice(nl + 1);
 
-    if (/^includeif\./.test(keyLower)) {
+    if (keyLower.startsWith('includeif.')) {
       return { ok: false, reason: 'repo-local git [includeIf] rejected' };
     }
     if (keyLower === 'include.path') {
@@ -517,13 +536,13 @@ export function classifyRiskFlags(relPath) {
   if (/(^|\/)(auth|login|oauth|jwt|token|session|crypto|secret|perm|rbac|acl|security|middleware|policy|guard|sanitiz|payment|billing|webhook)/.test(norm)) {
     flags.push('security_sensitive_path');
   }
-  if (/^(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|poetry\.lock|uv\.lock|requirements.*\.txt|cargo\.toml|cargo\.lock|go\.mod|go\.sum|pom\.xml|build\.gradle(\.kts)?|gemfile\.lock|composer\.lock|packages\.lock\.json)$/.test(base) || /\.csproj$/.test(base)) {
+  if (/^(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|poetry\.lock|uv\.lock|requirements.*\.txt|cargo\.toml|cargo\.lock|go\.mod|go\.sum|pom\.xml|build\.gradle(\.kts)?|gemfile\.lock|composer\.lock|packages\.lock\.json)$/.test(base) || base.endsWith('.csproj')) {
     flags.push('dependency_manifest');
   }
-  if (/^(dockerfile(\..+)?|docker-compose.*\.(yml|yaml)|.*\.tf|.*\.tfvars|.*\.bicep)$/.test(base) || /(^|\/)(\.github\/workflows|k8s|kubernetes|helm|terraform|infra)\//.test(norm)) {
+  if (/^(dockerfile(\..+)?|docker-compose.*\.(yml|yaml)|.*\.tf|.*\.tfvars|.*\.bicep)$/.test(base) || /(^|\/)(\.github\/(workflows|actions)|k8s|kubernetes|helm|terraform|infra)\//.test(norm) || /(^|\/)\.github\/dependabot\.ya?ml$/.test(norm)) {
     flags.push('iac_or_container');
   }
-  if (/\.sql$/.test(base) || /(^|\/)(migrations?|alembic|flyway)\//.test(norm) || norm.endsWith('prisma/schema.prisma')) {
+  if (base.endsWith('.sql') || /(^|\/)(migrations?|alembic|flyway)\//.test(norm) || norm.endsWith('prisma/schema.prisma')) {
     flags.push('sql_or_migration');
   }
   if (/(^|\/)(__tests__|tests?|specs?)\//.test(norm) || /\.(test|spec)\.[^.]+$/.test(base) || /_test\.[^.]+$/.test(base)) {
@@ -813,13 +832,14 @@ function collectGitScope(repoDir, opts, env, tools) {
     return { isGitRepo: safety.isGitRepo, error: `Git safety preflight rejected repository: ${safety.reason}` };
   }
 
-  const inside = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'rev-parse', '--is-inside-work-tree'], { cwd: repoDir, env });
+  const workRoot = safety.repoRoot || repoDir;
+  const inside = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'rev-parse', '--is-inside-work-tree'], { cwd: workRoot, env });
   if (!inside.ok) {
     return { isGitRepo: false, error: 'Target directory is not a git repository.' };
   }
 
-  const branch = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoDir, env }).stdout.trim() || 'HEAD';
-  const head = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'rev-parse', '--short', 'HEAD'], { cwd: repoDir, env });
+  const branch = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd: workRoot, env }).stdout.trim() || 'HEAD';
+  const head = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'rev-parse', '--short', 'HEAD'], { cwd: workRoot, env });
   const hasHead = head.ok;
 
   let changedFiles = [];
@@ -840,7 +860,7 @@ function collectGitScope(repoDir, opts, env, tools) {
     const view = runCmd(
       ghExe,
       ['pr', 'view', String(opts.pr), '--json', 'number,title,body,author,baseRefName,headRefName,files,url,state,additions,deletions'],
-      { cwd: repoDir, env, timeoutMs: 30000 }
+      { cwd: workRoot, env, timeoutMs: 30000 }
     );
     if (!view.ok) {
       return { isGitRepo: true, error: `gh pr view failed: ${(view.stderr || view.error || '').trim()}` };
@@ -857,7 +877,7 @@ function collectGitScope(repoDir, opts, env, tools) {
       additions: f.additions,
       deletions: f.deletions,
     }));
-    const prDiff = runCmd(ghExe, ['pr', 'diff', String(opts.pr)], { cwd: repoDir, env, timeoutMs: 30000 });
+    const prDiff = runCmd(ghExe, ['pr', 'diff', String(opts.pr)], { cwd: workRoot, env, timeoutMs: 30000 });
     if (!prDiff.ok) {
       return { isGitRepo: true, error: `gh pr diff failed: ${(prDiff.stderr || prDiff.error || '').trim()}` };
     }
@@ -871,72 +891,72 @@ function collectGitScope(repoDir, opts, env, tools) {
     const refErr = validateGitRefLike(opts.range, '--range');
     if (refErr) return { isGitRepo: true, error: refErr };
     rangeSpec = opts.range;
-    const nsRes = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--name-status', rangeSpec, '--'], { cwd: repoDir, env });
+    const nsRes = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--name-status', rangeSpec, '--'], { cwd: workRoot, env });
     if (!nsRes.ok) {
       return { isGitRepo: true, error: `git diff --name-status ${rangeSpec} failed: ${(nsRes.stderr || nsRes.error || '').trim()}` };
     }
     changedFiles = parseNameStatus(nsRes.stdout);
-    diffStat = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--stat', rangeSpec, '--'], { cwd: repoDir, env }).stdout.trim();
-    const diffRes = runGitDiffWithContext(gitExe, repoDir, [rangeSpec, '--'], { env, functionContext: opts.functionContext });
+    diffStat = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--stat', rangeSpec, '--'], { cwd: workRoot, env }).stdout.trim();
+    const diffRes = runGitDiffWithContext(gitExe, workRoot, [rangeSpec, '--'], { env, functionContext: opts.functionContext });
     diffText = diffRes.text;
     usedFunctionContext = diffRes.usedFunctionContext;
-    const u0 = runGitDiffZeroContext(gitExe, repoDir, [rangeSpec, '--'], { env });
+    const u0 = runGitDiffZeroContext(gitExe, workRoot, [rangeSpec, '--'], { env });
     changedLineRanges = parseChangedLineRanges(u0, { isZeroContext: true });
   } else if (opts.mode === 'staged') {
-    changedFiles = parseNameStatus(runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--cached', '--name-status'], { cwd: repoDir, env }).stdout);
-    diffStat = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--cached', '--stat'], { cwd: repoDir, env }).stdout.trim();
-    const diffRes = runGitDiffWithContext(gitExe, repoDir, ['--cached'], { env, functionContext: opts.functionContext });
+    changedFiles = parseNameStatus(runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--cached', '--name-status'], { cwd: workRoot, env }).stdout);
+    diffStat = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--cached', '--stat'], { cwd: workRoot, env }).stdout.trim();
+    const diffRes = runGitDiffWithContext(gitExe, workRoot, ['--cached'], { env, functionContext: opts.functionContext });
     diffText = diffRes.text;
     usedFunctionContext = diffRes.usedFunctionContext;
-    const u0 = runGitDiffZeroContext(gitExe, repoDir, ['--cached'], { env });
+    const u0 = runGitDiffZeroContext(gitExe, workRoot, ['--cached'], { env });
     changedLineRanges = parseChangedLineRanges(u0, { isZeroContext: true });
   } else if (opts.mode === 'branch') {
-    baseRef = opts.base || detectBaseBranch(gitExe, repoDir, env);
+    baseRef = opts.base || detectBaseBranch(gitExe, workRoot, env);
     const refErr = validateGitRefLike(baseRef, '--base');
     if (refErr) return { isGitRepo: true, error: refErr };
     const spec = `${baseRef}...HEAD`;
-    const nsRes = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--name-status', spec, '--'], { cwd: repoDir, env });
+    const nsRes = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--name-status', spec, '--'], { cwd: workRoot, env });
     if (!nsRes.ok) {
       return { isGitRepo: true, error: `git diff --name-status ${spec} failed: ${(nsRes.stderr || nsRes.error || '').trim()}` };
     }
     changedFiles = parseNameStatus(nsRes.stdout);
-    diffStat = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--stat', spec, '--'], { cwd: repoDir, env }).stdout.trim();
-    const diffRes = runGitDiffWithContext(gitExe, repoDir, [spec, '--'], { env, functionContext: opts.functionContext });
+    diffStat = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--stat', spec, '--'], { cwd: workRoot, env }).stdout.trim();
+    const diffRes = runGitDiffWithContext(gitExe, workRoot, [spec, '--'], { env, functionContext: opts.functionContext });
     diffText = diffRes.text;
     usedFunctionContext = diffRes.usedFunctionContext;
-    const u0 = runGitDiffZeroContext(gitExe, repoDir, [spec, '--'], { env });
+    const u0 = runGitDiffZeroContext(gitExe, workRoot, [spec, '--'], { env });
     changedLineRanges = parseChangedLineRanges(u0, { isZeroContext: true });
   } else {
     // working mode: staged + unstaged relative to HEAD (if exists) + untracked non-ignored files
     const seen = new Map();
     if (hasHead) {
-      for (const f of parseNameStatus(runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', 'HEAD', '--name-status'], { cwd: repoDir, env }).stdout)) {
+      for (const f of parseNameStatus(runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', 'HEAD', '--name-status'], { cwd: workRoot, env }).stdout)) {
         seen.set(f.path, f);
       }
-      diffStat = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', 'HEAD', '--stat'], { cwd: repoDir, env }).stdout.trim();
-      const diffRes = runGitDiffWithContext(gitExe, repoDir, ['HEAD'], { env, functionContext: opts.functionContext });
+      diffStat = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', 'HEAD', '--stat'], { cwd: workRoot, env }).stdout.trim();
+      const diffRes = runGitDiffWithContext(gitExe, workRoot, ['HEAD'], { env, functionContext: opts.functionContext });
       diffText = diffRes.text;
       usedFunctionContext = diffRes.usedFunctionContext;
-      const u0 = runGitDiffZeroContext(gitExe, repoDir, ['HEAD'], { env });
+      const u0 = runGitDiffZeroContext(gitExe, workRoot, ['HEAD'], { env });
       changedLineRanges = parseChangedLineRanges(u0, { isZeroContext: true });
     } else {
-      for (const f of parseNameStatus(runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--cached', '--name-status'], { cwd: repoDir, env }).stdout)) {
+      for (const f of parseNameStatus(runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--cached', '--name-status'], { cwd: workRoot, env }).stdout)) {
         seen.set(f.path, f);
       }
-      diffStat = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--cached', '--stat'], { cwd: repoDir, env }).stdout.trim();
-      const diffRes = runGitDiffWithContext(gitExe, repoDir, ['--cached'], { env, functionContext: opts.functionContext });
+      diffStat = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'diff', '--no-ext-diff', '--cached', '--stat'], { cwd: workRoot, env }).stdout.trim();
+      const diffRes = runGitDiffWithContext(gitExe, workRoot, ['--cached'], { env, functionContext: opts.functionContext });
       diffText = diffRes.text;
       usedFunctionContext = diffRes.usedFunctionContext;
-      const u0 = runGitDiffZeroContext(gitExe, repoDir, ['--cached'], { env });
+      const u0 = runGitDiffZeroContext(gitExe, workRoot, ['--cached'], { env });
       changedLineRanges = parseChangedLineRanges(u0, { isZeroContext: true });
     }
-    const untracked = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'ls-files', '--others', '--exclude-standard'], { cwd: repoDir, env }).stdout;
+    const untracked = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'ls-files', '--others', '--exclude-standard'], { cwd: workRoot, env }).stdout;
     const untrackedDiffParts = [];
     for (const line of untracked.split(/\r?\n/)) {
       const p = normalizeRelPath(line);
       if (p && !seen.has(p)) {
         seen.set(p, { path: p, status: 'A' });
-        const abs = path.join(repoDir, p);
+        const abs = path.join(workRoot, p);
         try {
           // Reject symlinks (use lstatSync) so untracked symlinks cannot exfiltrate host files
           const stat = fs.lstatSync(abs);
@@ -967,11 +987,11 @@ function collectGitScope(repoDir, opts, env, tools) {
     changedFiles = [...seen.values()];
   }
 
-  const workingTreeSkew = detectWorkingTreeSkew(gitExe, repoDir, opts, env);
+  const workingTreeSkew = detectWorkingTreeSkew(gitExe, workRoot, opts, env);
 
   // Enrich each changed file with language, existence (non-symlink), line_count, and risk flags
   const enriched = changedFiles.map((f) => {
-    const abs = path.join(repoDir, f.path);
+    const abs = path.join(workRoot, f.path);
     const exists = isRegularNonSymlinkFile(abs);
     const lineCount = exists ? countFileLines(abs) : null;
     if (f.status === 'A' && exists && !changedLineRanges.has(f.path) && lineCount && lineCount > 0) {
@@ -990,7 +1010,7 @@ function collectGitScope(repoDir, opts, env, tools) {
   const gitHistory = {};
   if (hasHead) {
     for (const f of enriched.filter((x) => x.exists).slice(0, 15)) {
-      const log = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'log', '-n', '3', '--oneline', '--', f.path], { cwd: repoDir, env, timeoutMs: 8000 });
+      const log = runCmd(gitExe, [...GIT_SAFE_PREFIX, 'log', '-n', '3', '--oneline', '--', f.path], { cwd: workRoot, env, timeoutMs: 8000 });
       if (log.ok && log.stdout.trim()) {
         gitHistory[f.path] = log.stdout.trim().split(/\r?\n/);
       }
@@ -998,7 +1018,7 @@ function collectGitScope(repoDir, opts, env, tools) {
   }
 
   // Check presence of repo rule files
-  const repoRuleFiles = ['AGENTS.md', 'GEMINI.md', '.agents/rules'].filter((p) => fs.existsSync(path.join(repoDir, p)));
+  const repoRuleFiles = ['AGENTS.md', 'GEMINI.md', '.agents/rules'].filter((p) => fs.existsSync(path.join(workRoot, p)));
 
   return {
     isGitRepo: true,
@@ -1072,13 +1092,26 @@ function redactInlineSecrets(text) {
   return out;
 }
 
-export function collectSpecContext(repoDir, specPath) {
+export function collectSpecContext(repoRoot, specPath, { baseDir = repoRoot } = {}) {
   if (!specPath) return null;
   if (typeof specPath !== 'string' || /[\0\r\n]/.test(specPath) || isUncPath(specPath)) {
     return { status: 'error', path: String(specPath), reason: 'invalid --spec path' };
   }
-  const absRepo = canonicalPathLower(repoDir);
-  const absSpec = path.resolve(repoDir, specPath);
+  const absRepo = canonicalPathLower(repoRoot);
+  let absSpec;
+  if (path.isAbsolute(specPath)) {
+    absSpec = path.resolve(specPath);
+  } else {
+    const fromBase = path.resolve(baseDir, specPath);
+    const fromRoot = path.resolve(repoRoot, specPath);
+    if (isInsideCanonicalDir(fromBase, absRepo) && fs.existsSync(fromBase)) {
+      absSpec = fromBase;
+    } else if (isInsideCanonicalDir(fromRoot, absRepo) && fs.existsSync(fromRoot)) {
+      absSpec = fromRoot;
+    } else {
+      absSpec = fromBase;
+    }
+  }
   if (!isInsideCanonicalDir(absSpec, absRepo)) {
     return { status: 'error', path: specPath, reason: '--spec path must stay inside repository root' };
   }
@@ -1095,7 +1128,7 @@ export function collectSpecContext(repoDir, specPath) {
       const content = truncateCodePoints(redactInlineSecrets(normalizeMultiline(raw)), SPEC_MAX_CHARS);
       return {
         status: 'ok',
-        path: normalizeRelPath(path.relative(repoDir, absSpec)),
+        path: normalizeRelPath(path.relative(repoRoot, absSpec)),
         truncated: st.size > SPEC_MAX_BYTES || content.length >= SPEC_MAX_CHARS,
         content,
       };
@@ -1370,6 +1403,31 @@ function collectFileOutlines(ctagsExe, repoDir, changedFiles, env) {
   return outlines;
 }
 
+export function mergeDiffLineSecrets(fileSecrets = [], diffLineSecrets = []) {
+  const merged = [...(fileSecrets || [])];
+  if (!Array.isArray(diffLineSecrets) || diffLineSecrets.length === 0) {
+    return merged;
+  }
+  const coveredCounts = new Map();
+  for (const s of merged) {
+    const key = s?.rule_id || '';
+    coveredCounts.set(key, (coveredCounts.get(key) || 0) + 1);
+  }
+  for (const ds of diffLineSecrets) {
+    const key = ds?.rule_id || '';
+    const remaining = coveredCounts.get(key) || 0;
+    if (remaining > 0) {
+      coveredCounts.set(key, remaining - 1);
+    } else {
+      merged.push({
+        target: '<diff>',
+        ...ds,
+      });
+    }
+  }
+  return merged;
+}
+
 function runTrivy(trivyExe, repoDir, changedFiles, diffText, env) {
   const existingFiles = changedFiles.filter((f) => f.exists && f.status !== 'D').slice(0, 100);
   if (existingFiles.length === 0 && !diffText) {
@@ -1450,15 +1508,8 @@ function runTrivy(trivyExe, repoDir, changedFiles, diffText, env) {
             });
           }
         }
-        // Surface diff-only secrets (e.g. deleted `-` lines or historical refs) in result.secrets too
-        if (result.diff_line_secrets.length > 0 && result.secrets.length === 0) {
-          for (const ds of result.diff_line_secrets) {
-            result.secrets.push({
-              target: '<diff>',
-              ...ds,
-            });
-          }
-        }
+        // Surface uncovered diff-only secrets (e.g. deleted `-` lines or historical refs) even when file secrets also exist
+        result.secrets = mergeDiffLineSecrets(result.secrets, result.diff_line_secrets);
       } else if (!diffSecretRes.ok) {
         result.notes.push(`trivy diff secret scan failed: ${(diffSecretRes.stderr || diffSecretRes.error || '').slice(0, 300)}`);
       }
@@ -1703,7 +1754,7 @@ function resolveJsToolCommand(cmdName, repoDir, env, { allowLocalNodeModules = f
             !CMD_METACHAR_RE.test(candidate) &&
             !extraArgs.some((a) => CMD_METACHAR_RE.test(String(a)))
           ) {
-            return { command: env.ComSpec || 'cmd.exe', prefixArgs: ['/d', '/c', candidate], display: candidate };
+            return { command: getEnvVarCI(env, 'ComSpec') || 'cmd.exe', prefixArgs: ['/d', '/c', candidate], display: candidate };
           }
           continue;
         }
@@ -2110,24 +2161,35 @@ export function finalizeCompilerChecks(checks, inDiffDiagnostics, crossFileDiagn
   };
 }
 
+export function createChangedFileMatcher(repoDir, changedFiles) {
+  const changedPathSet = new Set(
+    (changedFiles || [])
+      .filter((f) => f && f.status !== 'D' && f.path)
+      .map((f) => normalizeRelPath(f.path).toLowerCase()),
+  );
+  return (rawFilePath) => {
+    const raw = String(rawFilePath || '').trim();
+    if (!raw) return false;
+    const rel = path.isAbsolute(raw) ? path.relative(repoDir, raw) : raw;
+    return changedPathSet.has(normalizeRelPath(rel).toLowerCase());
+  };
+}
+
 function runCompilerChecks(repoDir, changedFiles, env) {
   const existingChanged = (changedFiles || []).filter((f) => f.status !== 'D');
   if (existingChanged.length === 0) {
     return { status: 'skipped', reason: 'no non-deleted files', checks: [], in_diff_diagnostics: [], cross_file_diagnostics: [], total_errors_in_diff: 0, total_warnings_in_diff: 0 };
   }
 
-  const changedPathSet = new Set(existingChanged.map((f) => normalizeRelPath(f.path).toLowerCase()));
   const langs = new Set(existingChanged.map((f) => f.language));
   const checks = [];
   const inDiffDiagnostics = [];
   const crossFileDiagnostics = [];
 
-  const matchesChangedFile = (line) => {
-    const normLine = line.replace(/\\/g, '/').toLowerCase();
-    for (const rel of changedPathSet) {
-      if (normLine.includes(rel)) return true;
-    }
-    return false;
+  const matchesChangedFile = createChangedFileMatcher(repoDir, existingChanged);
+  const matchesDiagLine = (line, re) => {
+    const m = re.exec(String(line || '').trim());
+    return m ? matchesChangedFile(m[1]) : false;
   };
 
   const pushFallbackErrorIfNeeded = (tool, res, diagCount) => {
@@ -2152,8 +2214,8 @@ function runCompilerChecks(repoDir, changedFiles, env) {
       });
       const lines = `${res.stdout}\n${res.stderr}`.split(/\r?\n/).filter(Boolean);
       const diagLines = lines.filter((l) => /:\d+:\d+:\s*(warning|error)(\[[^\]]+\])?:/i.test(l));
-      const inDiff = diagLines.filter(matchesChangedFile);
-      const outside = diagLines.filter((d) => !matchesChangedFile(d));
+      const inDiff = diagLines.filter((d) => matchesDiagLine(d, /^(.+?):\d+:\d+:/));
+      const outside = diagLines.filter((d) => !matchesDiagLine(d, /^(.+?):\d+:\d+:/));
       checks.push({
         tool: 'cargo check --all-targets',
         ok: res.ok,
@@ -2262,8 +2324,8 @@ function runCompilerChecks(repoDir, changedFiles, env) {
       const diagLines = `${res.stdout}\n${res.stderr}`
         .split(/\r?\n/)
         .filter((l) => /\.go:\d+/.test(l));
-      const inDiff = diagLines.filter(matchesChangedFile);
-      const outside = diagLines.filter((d) => !matchesChangedFile(d));
+      const inDiff = diagLines.filter((d) => matchesDiagLine(d, /^(.+?\.go):\d+/));
+      const outside = diagLines.filter((d) => !matchesDiagLine(d, /^(.+?\.go):\d+/));
       checks.push({
         tool: 'go vet ./...',
         ok: res.ok,
@@ -2284,10 +2346,14 @@ function runCompilerChecks(repoDir, changedFiles, env) {
     }
   }
 
-  // 4. Biome: biome check on changed JS/TS/CSS/JSON files
-  const biomeFiles = existingChanged
-    .filter((f) => /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|css|scss|json|jsonc)$/i.test(f.path))
-    .map((f) => f.path);
+  // 4. Biome: biome check on changed JS/TS/CSS/JSON files ONLY when the repo configures biome.json(c)
+  const hasBiomeConfig =
+    fs.existsSync(path.join(repoDir, 'biome.json')) || fs.existsSync(path.join(repoDir, 'biome.jsonc'));
+  const biomeFiles = hasBiomeConfig
+    ? existingChanged
+        .filter((f) => /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|css|scss|json|jsonc)$/i.test(f.path))
+        .map((f) => f.path)
+    : [];
   if (biomeFiles.length > 0) {
     const biomeCmd = resolveJsToolCommand('biome', repoDir, env, {
       allowLocalNodeModules: true,
@@ -2505,18 +2571,12 @@ function runCompilerChecks(repoDir, changedFiles, env) {
   if (shouldRunKnip(existingChanged)) {
     const knipCmd = resolveLocalNodeBin('knip', repoDir);
     if (knipCmd) {
-      const matchesChangedExactPath = (filePath) => {
-        const raw = String(filePath || '').trim();
-        if (!raw) return false;
-        const rel = path.isAbsolute(raw) ? path.relative(repoDir, raw) : raw;
-        return changedPathSet.has(normalizeRelPath(rel).toLowerCase());
-      };
       const res = runCmd(knipCmd.command, [...knipCmd.prefixArgs, '--reporter', 'json'], {
         cwd: repoDir,
         env,
         timeoutMs: 20000,
       });
-      const parsed = parseKnipJson(res.stdout, matchesChangedExactPath, res.ok);
+      const parsed = parseKnipJson(res.stdout, matchesChangedFile, res.ok);
       if (parsed.validJson) {
         checks.push({
           tool: 'knip',
@@ -2928,17 +2988,18 @@ function main() {
   const repoDir = path.resolve(opts.repo);
   const env = buildAugmentedEnv();
 
+  const needsGh = opts.mode === 'pr' || opts.issue !== null;
   const tools = {
     git: discoverTool('git', '--version', env),
-    gh: discoverTool('gh', '--version', env),
-    opengrep: discoverTool('opengrep', '--version', env),
-    trivy: discoverTool('trivy', '--version', env),
-    ast_grep: discoverTool('ast-grep', '--version', env),
-    rg: discoverTool('rg', '--version', env),
-    ctags: discoverTool('ctags', '--version', env),
-    difft: discoverTool('difft', '--version', env),
-    cargo_nextest: discoverTool('cargo-nextest', '--version', env),
-    sccache: discoverTool('sccache', '--version', env),
+    gh: needsGh ? discoverTool('gh', '--version', env) : discoverToolFast('gh', env),
+    opengrep: opts.skipOpengrep ? discoverToolFast('opengrep', env) : discoverTool('opengrep', '--version', env),
+    trivy: opts.skipTrivy ? discoverToolFast('trivy', env) : discoverTool('trivy', '--version', env),
+    ast_grep: discoverToolFast('ast-grep', env),
+    rg: discoverToolFast('rg', env),
+    ctags: discoverToolFast('ctags', env),
+    difft: discoverToolFast('difft', env),
+    cargo_nextest: discoverToolFast('cargo-nextest', env),
+    sccache: discoverToolFast('sccache', env),
   };
 
   const publicTools = stripToolBins(tools);
@@ -2949,8 +3010,9 @@ function main() {
     process.exit(1);
   }
 
-  const specContext = collectSpecContext(repoDir, opts.spec);
-  const issueContext = collectGhIssueContext(repoDir, opts.issue, env, tools.gh.available ? tools.gh.bin : null);
+  const scanRoot = gitScope.repoRoot || repoDir;
+  const specContext = collectSpecContext(scanRoot, opts.spec, { baseDir: repoDir });
+  const issueContext = collectGhIssueContext(scanRoot, opts.issue, env, tools.gh.available ? tools.gh.bin : null);
 
   const opengrep = opts.skipOpengrep
     ? {
@@ -2962,7 +3024,7 @@ function main() {
         pre_existing_summary: { total: 0, by_rule: {} },
       }
     : tools.opengrep.available
-      ? runOpengrep(tools.opengrep.bin, repoDir, gitScope.changedFiles, gitScope.changedLineRanges, env)
+      ? runOpengrep(tools.opengrep.bin, scanRoot, gitScope.changedFiles, gitScope.changedLineRanges, env)
       : {
           status: 'unavailable',
           reason: 'opengrep CLI not found in PATH',
@@ -2975,14 +3037,14 @@ function main() {
   const trivy = opts.skipTrivy
     ? { status: 'skipped', reason: 'disabled via --skip-trivy', secrets: [], diff_line_secrets: [], misconfigs: [], vulns: [] }
     : tools.trivy.available
-      ? runTrivy(tools.trivy.bin, repoDir, gitScope.changedFiles, gitScope.diffText, env)
+      ? runTrivy(tools.trivy.bin, scanRoot, gitScope.changedFiles, gitScope.diffText, env)
       : { status: 'unavailable', reason: 'trivy CLI not found in PATH', secrets: [], diff_line_secrets: [], misconfigs: [], vulns: [] };
 
-  const fileOutlines = collectFileOutlines(tools.ctags.available ? tools.ctags.bin : null, repoDir, gitScope.changedFiles, env);
+  const fileOutlines = collectFileOutlines(tools.ctags.available ? tools.ctags.bin : null, scanRoot, gitScope.changedFiles, env);
 
   const compilerChecks = opts.skipCompilerCheck
-    ? { status: 'skipped', reason: 'disabled via --skip-compiler-check', checks: [], in_diff_diagnostics: [], total_errors_in_diff: 0, total_warnings_in_diff: 0 }
-    : runCompilerChecks(repoDir, gitScope.changedFiles, env);
+    ? { status: 'skipped', reason: 'disabled via --skip-compiler-check', checks: [], in_diff_diagnostics: [], cross_file_diagnostics: [], total_errors_in_diff: 0, total_warnings_in_diff: 0 }
+    : runCompilerChecks(scanRoot, gitScope.changedFiles, env);
 
   const safeDiffText = redactSecretsInDiff(gitScope.diffText, trivy.secrets, trivy.diff_line_secrets);
   const riskSummary = computeRiskSummary(gitScope.changedFiles, safeDiffText, trivy.secrets, compilerChecks);
@@ -3011,7 +3073,8 @@ function main() {
     ok: true,
     full_report_path: outPath,
     scope: {
-      repo: repoDir,
+      repo: scanRoot,
+      ...(canonicalPathLower(scanRoot) !== canonicalPathLower(repoDir) ? { requested_repo: repoDir } : {}),
       mode: opts.mode,
       branch: gitScope.branch,
       head: gitScope.head,

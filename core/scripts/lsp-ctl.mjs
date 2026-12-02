@@ -234,20 +234,43 @@ export function parseCliArgs(argv) {
   const args = argv.slice(2);
   const flags = { json: false, limit: DEFAULT_OUTLINE_LIMIT, context: 0, maxLines: DEFAULT_SNIPPET_MAX_LINES, help: false };
   const pos = [];
+  let endOfOptions = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (endOfOptions) {
+      pos.push(a);
+      continue;
+    }
+    if (a === '--') { endOfOptions = true; continue; }
     if (a === '--json') flags.json = true;
     else if (a === '--help' || a === '-h') flags.help = true;
-    else if (a === '--limit' && args[i + 1] !== undefined) flags.limit = Number(args[++i]);
-    else if (a === '--context' && args[i + 1] !== undefined) { const n = Number(args[++i]); if (Number.isFinite(n) && n >= 0) flags.context = Math.floor(n); }
-    else if (a === '--max-lines' && args[i + 1] !== undefined) { const n = Number(args[++i]); if (Number.isFinite(n) && n > 0) flags.maxLines = Math.floor(n); }
+    else if (a === '--limit' || a === '--context' || a === '--max-lines') {
+      const val = args[++i];
+      if (val === undefined || val.startsWith('-')) {
+        throw new Error(`${a} requires a numeric value`);
+      }
+      const n = Number(val);
+      if (!Number.isFinite(n) || (a === '--max-lines' ? n <= 0 : n < 0)) {
+        throw new Error(`${a} requires a valid number (got: ${val})`);
+      }
+      if (a === '--limit') flags.limit = Math.floor(n);
+      else if (a === '--context') flags.context = Math.floor(n);
+      else flags.maxLines = Math.floor(n);
+    } else if (a.startsWith('-')) throw new Error(`Unknown option: ${a}`);
     else pos.push(a);
   }
   return { command: pos[0] || null, positional: pos.slice(1), flags };
 }
 
 function main() {
-  const { command, positional, flags } = parseCliArgs(process.argv);
+  let parsed;
+  try {
+    parsed = parseCliArgs(process.argv);
+  } catch (err) {
+    console.error(`Error: ${err.message}`);
+    process.exit(1);
+  }
+  const { command, positional, flags } = parsed;
   if (flags.help || !command) {
     console.log('Usage:\n  lsp-ctl outline <file> [--limit <n>] [--json]\n  lsp-ctl snippet <file> <symbol> [--context <n>] [--max-lines <n>] [--json]');
     process.exit(0);

@@ -115,6 +115,23 @@ describe('session_start lightweight hook tests', () => {
       });
       assert.equal(rOther.status, 0);
       assert.deepEqual(JSON.parse(rOther.stdout), {});
+
+      // UTF-8 BOM + malformed JSON must never crash codex hook
+      const rBom = spawnSync(process.execPath, [codexPath], {
+        input: `\uFEFF${JSON.stringify({ hook_event_name: 'SessionStart', cwd: tmpDir })}`,
+        encoding: 'utf8',
+        shell: false,
+      });
+      assert.equal(rBom.status, 0, rBom.stderr);
+      assert.match(JSON.parse(rBom.stdout).hookSpecificOutput?.additionalContext || '', /Go/);
+
+      const rBad = spawnSync(process.execPath, [codexPath], {
+        input: '{not-valid-json',
+        encoding: 'utf8',
+        shell: false,
+      });
+      assert.equal(rBad.status, 0, rBad.stderr);
+      assert.deepEqual(JSON.parse(rBad.stdout), {});
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
