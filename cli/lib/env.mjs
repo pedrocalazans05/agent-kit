@@ -8,7 +8,7 @@ import path from 'node:path';
  */
 export function parseDotEnv(content) {
   const result = {};
-  for (const rawLine of content.split(/\r?\n/)) {
+  for (const rawLine of String(content || '').replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
     const line = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
@@ -89,7 +89,7 @@ export function resolveRuntimeContext({
   const opengrepRulesDir =
     getEnvVar(mergedEnv, 'OPENGREP_RULES_DIR') ||
     firstExistingPath([
-      'D:\\Development\\opengrep-rules',
+      ...(process.platform === 'win32' ? ['D:\\Development\\opengrep-rules'] : []),
       path.join(resolvedHomeDir, 'opengrep-rules'),
       path.join(resolvedHomeDir, '.opengrep-rules'),
     ]) ||

@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ensureDirLink,
+  isAgentKitHookCommand,
+  mergeHookEventGroups,
   removeOwnedLink,
   removePathIfExists,
   syncManagedBlock,
@@ -53,19 +55,25 @@ export function installClaude(ctx, opts = {}) {
     warnings.push('CONTEXT7_API_KEY is not set in .env; Context7 Authorization header omitted in ~/.claude.json.');
   }
 
-  // 1. Preserve ~/.claude/settings.json `env` block and user keys while wiring SessionStart (and removing Stop hook)
+  // 1. Preserve ~/.claude/settings.json `env` block and existing user hooks while upserting SessionStart & removing only legacy agent-kit Stop hooks
   const sessionStartCmd = `node "${path.join(ctx.repoRoot, 'core', 'hooks', 'session_start.mjs').replace(/\\/g, '/')}"`;
+  const isOwnedHook = (cmd) => isAgentKitHookCommand(cmd, ctx.repoRoot);
   results.push(
     writeJsonMerged(
       path.join(claudeDir, 'settings.json'),
       (existing) => {
-        const nextHooks = { ...existing.hooks };
-        delete nextHooks.Stop;
-        nextHooks.SessionStart = [
+        const nextHooks = mergeHookEventGroups(
+          existing.hooks,
           {
-            hooks: [{ type: 'command', command: sessionStartCmd, timeout: 8 }],
+            removeOwnedFrom: ['Stop'],
+            upsert: {
+              SessionStart: {
+                hooks: [{ type: 'command', command: sessionStartCmd, timeout: 8 }],
+              },
+            },
           },
-        ];
+          isOwnedHook,
+        );
         return {
           ...existing,
           hooks: nextHooks,

@@ -9,12 +9,15 @@ import { installClaude } from './adapters/claude.mjs';
 import { installCodex } from './adapters/codex.mjs';
 import {
   buildDoctorSearchPath,
+  buildUpdateForwardArgs,
   buildWingetInstallArgs,
   computeUserPathUpdate,
   DOCTOR_TOOLS,
   detectInstalledHarnesses,
   ensureBinInUserPath,
+  ensureKitUserEnvVars,
   ensureSystemOneInstalled,
+  ensureUserEnvVar,
   parseCliArgs,
   parseRegQueryPathOutput,
   resolveHarnesses,
@@ -265,8 +268,12 @@ command = "old"
   );
   fs.writeFileSync(path.join(codexDir, 'hooks.json'), JSON.stringify({
     hooks: {
-      SubagentStart: [{ matcher: '^dev$', hooks: [{ type: 'command', command: 'old' }] }],
-      SubagentStop: [{ matcher: '^dev$', hooks: [{ type: 'command', command: 'old' }] }],
+      SessionStart: [{ hooks: [{ type: 'command', command: 'echo user-codex-start' }] }],
+      SubagentStart: [{ matcher: '^dev$', hooks: [{ type: 'command', command: `node "${path.join(REPO_ROOT, 'core', 'hooks', 'codex.mjs').replace(/\\/g, '/')}"` }] }],
+      SubagentStop: [
+        { matcher: '^dev$', hooks: [{ type: 'command', command: 'node "C:/old/agent-kit/core/hooks/codex.mjs"' }] },
+        { matcher: '^custom$', hooks: [{ type: 'command', command: 'echo user-subagent-stop' }] },
+      ],
     },
   }));
   fs.writeFileSync(path.join(codexDir, 'AGENTS.md'), '# User Custom Header\n\nKeep this.\n');
@@ -352,8 +359,12 @@ command = "old"
 
   const hooksJson = JSON.parse(fs.readFileSync(path.join(codexDir, 'hooks.json'), 'utf8'));
   assert.equal(hooksJson.hooks.SubagentStart, undefined);
-  assert.equal(hooksJson.hooks.SubagentStop, undefined);
-  assert.match(hooksJson.hooks.SessionStart[0].hooks[0].command, /core\/hooks\/codex\.mjs/);
+  assert.deepEqual(hooksJson.hooks.SubagentStop, [
+    { matcher: '^custom$', hooks: [{ type: 'command', command: 'echo user-subagent-stop' }] },
+  ]);
+  assert.equal(hooksJson.hooks.SessionStart.length, 2);
+  assert.equal(hooksJson.hooks.SessionStart[0].hooks[0].command, 'echo user-codex-start');
+  assert.match(hooksJson.hooks.SessionStart[1].hooks[0].command, /core\/hooks\/codex\.mjs/);
 
   const second = installCodex(ctx, { codexDir });
   assert.deepEqual(second.results.filter((r) => r.status !== 'unchanged'), []);
@@ -374,7 +385,11 @@ test('claude adapter preserves settings.json env and .claude.json metadata, link
       },
       enableWorkflows: true,
       hooks: {
-        Stop: [{ hooks: [{ type: 'command', command: 'old-stop' }] }],
+        SessionStart: [{ hooks: [{ type: 'command', command: 'echo user-claude-start' }] }],
+        Stop: [
+          { hooks: [{ type: 'command', command: 'node "C:/old/agent-kit/core/hooks/stop_hygiene.mjs"' }] },
+          { hooks: [{ type: 'command', command: 'echo user-claude-stop' }] },
+        ],
       },
     }, null, 2),
   );
@@ -430,8 +445,12 @@ test('claude adapter preserves settings.json env and .claude.json metadata, link
   assert.equal(settings.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:31415');
   assert.equal(settings.env.ANTHROPIC_AUTH_TOKEN, 'keep-local-token');
   assert.equal(settings.enableWorkflows, true);
-  assert.ok(Array.isArray(settings.hooks.SessionStart));
-  assert.equal(settings.hooks.Stop, undefined);
+  assert.equal(settings.hooks.SessionStart.length, 2);
+  assert.equal(settings.hooks.SessionStart[0].hooks[0].command, 'echo user-claude-start');
+  assert.match(settings.hooks.SessionStart[1].hooks[0].command, /core\/hooks\/session_start\.mjs/);
+  assert.deepEqual(settings.hooks.Stop, [
+    { hooks: [{ type: 'command', command: 'echo user-claude-stop' }] },
+  ]);
 
   const claudeJson = JSON.parse(fs.readFileSync(claudeJsonPath, 'utf8'));
   assert.equal(claudeJson.machineID, 'abc-123');
@@ -754,24 +773,39 @@ test('runDoctor includes harnessChecks accurately for isolated homeDir and PATH'
   );
 });
 
-test('ensureSystemOneInstalled supports --skip-system-one, dry-run, clone+install, and pull+install', (t) => {
-  const parsed = parseCliArgs(['install', '--harness', 'antigravity', '--skip-system-one']);
-  assert.equal(parsed.flags.skipSystemOne, true);
+test('ensureSystemOneInstalled is opt-in (--with-system-one), preserved across update re-exec, and supports dry-run/clone/pull', (t) => {
+  const parsedDefault = parseCliArgs(['install', '--harness', 'antigravity']);
+  assert.equal(parsedDefault.flags.withSystemOne, false);
+  assert.equal(buildUpdateForwardArgs(parsedDefault.flags).includes('--with-system-one'), false);
+
+  const parsedOptIn = parseCliArgs(['update', '--harness', 'antigravity', '--with-system-one']);
+  assert.equal(parsedOptIn.flags.withSystemOne, true);
+  assert.ok(buildUpdateForwardArgs(parsedOptIn.flags).includes('--with-system-one'));
 
   const home = makeTempHome(t);
   const ctx = resolveRuntimeContext({ repoRoot: REPO_ROOT, homeDir: home, env: {}, dotEnv: {} });
   const targetDir = path.join(home, 'system-one');
 
-  // Skip flag
-  const skipped = ensureSystemOneInstalled(ctx, { skipSystemOne: true, installDir: targetDir, platform: 'win32' });
-  assert.equal(skipped.status, 'skipped');
+  // Default (opt-in omitted) must skip without running anything
+  let defaultRunnerCalled = false;
+  const skippedDefault = ensureSystemOneInstalled(ctx, {
+    installDir: targetDir,
+    platform: 'win32',
+    runner: () => {
+      defaultRunnerCalled = true;
+      return { status: 0 };
+    },
+  });
+  assert.equal(skippedDefault.status, 'skipped');
+  assert.equal(defaultRunnerCalled, false);
 
-  // Non-Windows skip
-  const nonWin = ensureSystemOneInstalled(ctx, { installDir: targetDir, platform: 'linux' });
+  // Non-Windows skip even with --with-system-one
+  const nonWin = ensureSystemOneInstalled(ctx, { withSystemOne: true, installDir: targetDir, platform: 'linux' });
   assert.equal(nonWin.status, 'skipped');
 
   // Default targetDir resolves alongside agent-kit (sibling folder) when S1_HOME is unset
   const defaultDry = ensureSystemOneInstalled(ctx, {
+    withSystemOne: true,
     dryRun: true,
     platform: 'win32',
     runner: () => ({ status: 0 }),
@@ -780,6 +814,7 @@ test('ensureSystemOneInstalled supports --skip-system-one, dry-run, clone+instal
 
   // Dry-run when directory does not exist yet
   const dry = ensureSystemOneInstalled(ctx, {
+    withSystemOne: true,
     dryRun: true,
     installDir: targetDir,
     platform: 'win32',
@@ -801,6 +836,7 @@ test('ensureSystemOneInstalled supports --skip-system-one, dry-run, clone+instal
     return { status: 0 };
   };
   const installed = ensureSystemOneInstalled(ctx, {
+    withSystemOne: true,
     installDir: targetDir,
     platform: 'win32',
     runner: fakeCloneRunner,
@@ -814,6 +850,7 @@ test('ensureSystemOneInstalled supports --skip-system-one, dry-run, clone+instal
   // Existing repo: pull + install.ps1
   calls.length = 0;
   const updated = ensureSystemOneInstalled(ctx, {
+    withSystemOne: true,
     installDir: targetDir,
     platform: 'win32',
     runner: fakeCloneRunner,
@@ -823,6 +860,80 @@ test('ensureSystemOneInstalled supports --skip-system-one, dry-run, clone+instal
   assert.equal(calls[0][0], 'git');
   assert.equal(calls[0][1][2], 'pull');
   assert.equal(calls[1][0], 'powershell.exe');
+});
+
+test('skills avoid hardcoded user/drive paths and ensureKitUserEnvVars configures AGENT_KIT_HOME & OPENGREP_RULES_DIR safely', (t) => {
+  for (const skill of ['lsp-cli', 'opengrep', 'pr-review']) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, 'core', 'skills', skill, 'SKILL.md'), 'utf8');
+    assert.equal(/C:\\Users\\Pedro/i.test(content), false, `Hardcoded user path found in ${skill}/SKILL.md`);
+    assert.equal(/D:\\Development/i.test(content), false, `Hardcoded drive path found in ${skill}/SKILL.md`);
+  }
+
+  const home = makeTempHome(t);
+  const rulesDir = path.join(home, 'custom-opengrep-rules');
+  fs.mkdirSync(rulesDir, { recursive: true });
+  const ctx = resolveRuntimeContext({
+    repoRoot: REPO_ROOT,
+    homeDir: home,
+    env: {},
+    dotEnv: { OPENGREP_RULES_DIR: rulesDir },
+  });
+
+  const regState = new Map();
+  const mockReg = (args) => {
+    if (args[0] === 'query' && args.includes('/v')) {
+      const name = args[args.indexOf('/v') + 1];
+      if (!regState.has(name)) return { status: 1, stdout: '', stderr: 'not found' };
+      return { status: 0, stdout: `HKEY_CURRENT_USER\\Environment\r\n    ${name}    REG_SZ    ${regState.get(name)}\r\n`, stderr: '' };
+    }
+    if (args[0] === 'query') return { status: 0, stdout: 'HKEY_CURRENT_USER\\Environment\r\n', stderr: '' };
+    if (args[0] === 'add') {
+      const name = args[args.indexOf('/v') + 1];
+      const val = args[args.indexOf('/d') + 1];
+      regState.set(name, val);
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    return { status: 1, stdout: '', stderr: '' };
+  };
+
+  const dry = ensureKitUserEnvVars(ctx, { dryRun: true, apply: true, regRunner: mockReg, platform: 'win32' });
+  assert.deepEqual(
+    dry.map((r) => ({ name: r.name, status: r.status })),
+    [
+      { name: 'AGENT_KIT_HOME', status: 'would-set' },
+      { name: 'OPENGREP_RULES_DIR', status: 'would-set' },
+    ],
+  );
+  assert.equal(regState.size, 0);
+
+  const applied = ensureKitUserEnvVars(ctx, { dryRun: false, apply: true, regRunner: mockReg, platform: 'win32' });
+  assert.deepEqual(
+    applied.map((r) => ({ name: r.name, status: r.status })),
+    [
+      { name: 'AGENT_KIT_HOME', status: 'updated' },
+      { name: 'OPENGREP_RULES_DIR', status: 'updated' },
+    ],
+  );
+  assert.equal(regState.get('AGENT_KIT_HOME'), REPO_ROOT);
+  assert.equal(regState.get('OPENGREP_RULES_DIR'), rulesDir);
+
+  const idempotent = ensureKitUserEnvVars(ctx, { dryRun: false, apply: true, regRunner: mockReg, platform: 'win32' });
+  assert.ok(idempotent.every((r) => r.status === 'unchanged'));
+
+  const posixSkip = ensureUserEnvVar(ctx, 'AGENT_KIT_HOME', REPO_ROOT, { platform: 'linux', regRunner: mockReg });
+  assert.equal(posixSkip.status, 'skipped');
+
+  // Stale AGENT_KIT_HOME in process env must not cause false [MISS] when Registry already matches repoRoot
+  const staleCtx = resolveRuntimeContext({
+    repoRoot: REPO_ROOT,
+    homeDir: home,
+    env: { Path: '', AGENT_KIT_HOME: path.join(home, 'old-agent-kit') },
+    dotEnv: {},
+  });
+  const docFromReg = runDoctor(staleCtx, { bootstrap: false }, { platform: 'win32', regRunner: mockReg });
+  const homeCheck = docFromReg.envChecks.find((e) => e.name === 'AGENT_KIT_HOME');
+  assert.equal(homeCheck?.ok, true);
+  assert.equal(homeCheck?.path, REPO_ROOT);
 });
 
 test('fs-safe and CLI regressions: dir target guard, symlink JSON merge, TOML comments with triple quotes, dead --file removal, Windows doctor PATH/re-eval', (t) => {

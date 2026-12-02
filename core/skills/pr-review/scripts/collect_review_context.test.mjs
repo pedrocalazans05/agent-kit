@@ -16,6 +16,7 @@ import {
   createChangedFileMatcher,
   detectLanguage,
   finalizeCompilerChecks,
+  findSecurityRuleDirs,
   isOxlintMissingTypeAwareBackend,
   mergeDiffLineSecrets,
   parseActionlintJson,
@@ -32,6 +33,7 @@ import {
   partitionOpengrepFindings,
   redactSecretsInDiff,
   resolveLocalNodeBin,
+  resolveOpengrepRulesRoot,
   shouldRunKnip,
   validateGhIssueNumber,
 } from './collect_review_context.mjs';
@@ -95,6 +97,31 @@ describe('collect_review_context unit tests', () => {
     assert.equal(matcher(path.join(repoRoot, 'a.ts')), true);
     assert.equal(matcher('src/data.ts'), false);
     assert.equal(matcher('src/other/index.ts'), false);
+  });
+
+  it('resolveOpengrepRulesRoot honors process env, kit .env file, and custom rule directory discovery', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crc-og-rules-'));
+    try {
+      const envRules = path.join(tmpDir, 'env-rules');
+      const dotEnvRules = path.join(tmpDir, 'dotenv-rules');
+      const pySec = path.join(dotEnvRules, 'python', 'lang', 'security');
+      fs.mkdirSync(envRules, { recursive: true });
+      fs.mkdirSync(pySec, { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, '.env'), `OPENGREP_RULES_DIR="${dotEnvRules}"\n`, 'utf8');
+
+      // 1. Process env takes precedence over .env
+      assert.equal(
+        resolveOpengrepRulesRoot({ OPENGREP_RULES_DIR: envRules }, { kitRoot: tmpDir, homeDir: tmpDir }),
+        path.resolve(envRules),
+      );
+      // 2. .env takes precedence over default fallbacks when process env is unset
+      const fromDotEnv = resolveOpengrepRulesRoot({}, { kitRoot: tmpDir, homeDir: tmpDir });
+      assert.equal(fromDotEnv, path.resolve(dotEnvRules));
+      // 3. findSecurityRuleDirs discovers security rules inside resolved custom directory
+      assert.deepEqual(findSecurityRuleDirs(['python'], fromDotEnv), [pySec]);
+    } finally {
+      rmDirSafe(tmpDir);
+    }
   });
 
   it('validateGhIssueNumber accepts positive integers and rejects flag injection / invalid values', () => {

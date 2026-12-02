@@ -13,7 +13,7 @@ Run `collect_review_context.mjs` first so reviews start from verified diff, scan
 ## 1. Run the Collector
 
 ```powershell
-$collector = "C:\Users\Pedro\agent-kit\core\skills\pr-review\scripts\collect_review_context.mjs"
+$collector = Join-Path $env:AGENT_KIT_HOME "core\skills\pr-review\scripts\collect_review_context.mjs"
 
 # Uncommitted changes (default) | staged | branch | range | PR
 node $collector --repo . --mode working

@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ensureDirLink,
+  isAgentKitHookCommand,
+  mergeHookEventGroups,
   mergeTomlSections,
   removeOwnedLink,
   removePathIfExists,
@@ -71,17 +73,24 @@ export function installCodex(ctx, opts = {}) {
   });
   results.push(writeTextIfChanged(configTomlPath, mergedToml, opts));
 
-  // 2. Merge ~/.codex/hooks.json: wire SessionStart for main + subagents, drop SubagentStart/SubagentStop
+  // 2. Merge ~/.codex/hooks.json non-destructively: preserve user hooks while upserting SessionStart & removing only legacy agent-kit SubagentStart/SubagentStop hooks
   const codexHookCmd = `node "${path.join(ctx.repoRoot, 'core', 'hooks', 'codex.mjs').replace(/\\/g, '/')}"`;
   const hookDef = { type: 'command', command: codexHookCmd, timeout: 8 };
+  const isOwnedHook = (cmd) => isAgentKitHookCommand(cmd, ctx.repoRoot);
   results.push(
     writeJsonMerged(
       path.join(codexDir, 'hooks.json'),
       (existing) => {
-        const nextHooks = { ...existing.hooks };
-        delete nextHooks.SubagentStart;
-        delete nextHooks.SubagentStop;
-        nextHooks.SessionStart = [{ hooks: [hookDef] }];
+        const nextHooks = mergeHookEventGroups(
+          existing.hooks,
+          {
+            removeOwnedFrom: ['SubagentStart', 'SubagentStop'],
+            upsert: {
+              SessionStart: { hooks: [hookDef] },
+            },
+          },
+          isOwnedHook,
+        );
         return { ...existing, hooks: nextHooks };
       },
       opts,

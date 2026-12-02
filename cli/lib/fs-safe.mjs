@@ -342,3 +342,68 @@ export function mergeTomlSections(existingToml, desiredSections, { removeSection
     .replace(/\n+$/g, '');
   return joined.length > 0 ? `${joined}\n` : '';
 }
+
+const KNOWN_KIT_HOOK_RE = /(?:^|\/)core\/hooks\/(?:session_start|codex|stop_hygiene|subagent_start|subagent_stop)\.mjs(?:["'\s]|$)/i;
+
+/**
+ * Returns true if a hook command string belongs to agent-kit.
+ */
+export function isAgentKitHookCommand(command, repoRoot = '') {
+  if (typeof command !== 'string' || !command.trim()) return false;
+  const normCmd = command.replace(/\\/g, '/').toLowerCase();
+  if (repoRoot) {
+    const normHooksDir = `${path.resolve(repoRoot).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()}/core/hooks/`;
+    if (normCmd.includes(normHooksDir)) return true;
+  }
+  if (normCmd.includes('agent-kit/core/hooks/')) return true;
+  return KNOWN_KIT_HOOK_RE.test(normCmd);
+}
+
+function filterOwnedHookEntries(entries, isOwnedCommand) {
+  if (!Array.isArray(entries)) return { kept: [], removedCount: 0 };
+  const kept = [];
+  let removedCount = 0;
+  for (const entry of entries) {
+    if (entry && typeof entry === 'object' && Array.isArray(entry.hooks)) {
+      const remainingHooks = entry.hooks.filter((h) => !isOwnedCommand(h?.command));
+      const removedHere = entry.hooks.length - remainingHooks.length;
+      removedCount += removedHere;
+      if (removedHere === 0) {
+        kept.push(entry);
+      } else if (remainingHooks.length > 0) {
+        kept.push({ ...entry, hooks: remainingHooks });
+      }
+    } else if (entry && typeof entry === 'object' && typeof entry.command === 'string' && isOwnedCommand(entry.command)) {
+      removedCount += 1;
+    } else {
+      kept.push(entry);
+    }
+  }
+  return { kept, removedCount };
+}
+
+/**
+ * Non-destructively merge agent-kit hook entries into Claude/Codex `hooks` maps:
+ * preserves all user-defined hooks across SessionStart, Stop, SubagentStart, SubagentStop, etc.,
+ * only updating or removing entries owned by agent-kit.
+ */
+export function mergeHookEventGroups(existingHooks, { upsert = {}, removeOwnedFrom = [] } = {}, isOwnedCommand) {
+  const nextHooks = { ...existingHooks };
+
+  for (const event of removeOwnedFrom) {
+    if (!Array.isArray(nextHooks[event])) continue;
+    const { kept, removedCount } = filterOwnedHookEntries(nextHooks[event], isOwnedCommand);
+    if (removedCount > 0) {
+      if (kept.length === 0) delete nextHooks[event];
+      else nextHooks[event] = kept;
+    }
+  }
+
+  for (const [event, desiredGroup] of Object.entries(upsert)) {
+    const existingList = Array.isArray(nextHooks[event]) ? nextHooks[event] : [];
+    const { kept } = filterOwnedHookEntries(existingList, isOwnedCommand);
+    nextHooks[event] = [...kept, desiredGroup];
+  }
+
+  return nextHooks;
+}

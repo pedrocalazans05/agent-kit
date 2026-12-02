@@ -48,7 +48,7 @@ export function parseCliArgs(argv) {
     dryRun: false,
     noBackup: false,
     skipPull: false,
-    skipSystemOne: false,
+    withSystemOne: false,
     bootstrap: false,
     apply: false,
     path: false,
@@ -61,7 +61,7 @@ export function parseCliArgs(argv) {
     else if (arg === '--dry-run') flags.dryRun = true;
     else if (arg === '--no-backup') flags.noBackup = true;
     else if (arg === '--skip-pull') flags.skipPull = true;
-    else if (arg === '--skip-system-one') flags.skipSystemOne = true;
+    else if (arg === '--with-system-one') flags.withSystemOne = true;
     else if (arg === '--bootstrap') flags.bootstrap = true;
     else if (arg === '--apply') flags.apply = true;
     else if (arg === '--path') flags.path = true;
@@ -185,14 +185,21 @@ export function computeUserPathUpdate(currentRawPath, binDir) {
   return { changed: true, nextPath };
 }
 
-export function parseRegQueryPathOutput(stdout) {
+export function parseRegQueryValueOutput(stdout, valueName) {
+  const escaped = String(valueName || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^\\s*${escaped}\\s+(REG_EXPAND_SZ|REG_SZ)\\s*(.*)$`, 'i');
   for (const line of String(stdout || '').split(/\r?\n/)) {
-    const m = /^\s*Path\s+(REG_EXPAND_SZ|REG_SZ)\s*(.*)$/i.exec(line);
+    const m = re.exec(line);
     if (m) {
-      return { matched: true, type: m[1].toUpperCase(), value: m[2] || '' };
+      return { matched: true, type: m[1].toUpperCase(), value: (m[2] || '').trim() };
     }
   }
-  return { matched: false, type: 'REG_EXPAND_SZ', value: '' };
+  return { matched: false, type: 'REG_SZ', value: '' };
+}
+
+export function parseRegQueryPathOutput(stdout) {
+  const parsed = parseRegQueryValueOutput(stdout, 'Path');
+  return parsed.matched ? parsed : { matched: false, type: 'REG_EXPAND_SZ', value: '' };
 }
 
 function defaultRegRunner(args) {
@@ -253,6 +260,67 @@ export function ensureBinInUserPath(ctx, { dryRun = false, apply = true, regRunn
   return { status: 'updated', binDir };
 }
 
+export function ensureUserEnvVar(
+  ctx,
+  varName,
+  desiredValue,
+  { dryRun = false, apply = true, regRunner = null, platform = process.platform } = {},
+) {
+  const value = String(desiredValue || '').trim();
+  if (!varName || !value) {
+    return { status: 'skipped', reason: 'empty value', name: varName, value };
+  }
+  if (platform !== 'win32') {
+    return { status: 'skipped', reason: 'non-Windows', name: varName, value };
+  }
+  const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT);
+  const isIsolatedHome = path.resolve(ctx.homeDir).toLowerCase() !== path.resolve(os.homedir()).toLowerCase();
+  if (!regRunner && (isTestEnv || isIsolatedHome)) {
+    return { status: 'skipped', reason: 'test or isolated homeDir', name: varName, value };
+  }
+
+  const runReg = regRunner || defaultRegRunner;
+  const q = runReg(['query', 'HKCU\\Environment', '/v', varName]);
+  if (q.error) {
+    return { status: 'skipped', reason: `reg query error: ${q.error.message}`, name: varName, value };
+  }
+
+  if (q.status === 0) {
+    const parsed = parseRegQueryValueOutput(q.stdout, varName);
+    if (!parsed.matched) {
+      return { status: 'skipped', reason: 'unexpected reg query output format', name: varName, value };
+    }
+    if (normalizePathEntry(parsed.value) === normalizePathEntry(value)) {
+      return { status: 'unchanged', name: varName, value };
+    }
+  } else if (q.status === 1) {
+    const envCheck = runReg(['query', 'HKCU\\Environment']);
+    if (envCheck.error || envCheck.status !== 0) {
+      return { status: 'skipped', reason: 'HKCU\\Environment unreadable', name: varName, value };
+    }
+  } else {
+    return { status: 'skipped', reason: `reg query exited ${q.status}`, name: varName, value };
+  }
+
+  if (dryRun || !apply) {
+    return { status: 'would-set', name: varName, value };
+  }
+
+  const add = runReg(['add', 'HKCU\\Environment', '/v', varName, '/t', 'REG_SZ', '/d', value, '/f']);
+  if (add.error || add.status !== 0) {
+    throw new Error(`Failed to update HKCU\\Environment\\${varName}: ${add.stderr || add.error?.message || `exit ${add.status}`}`);
+  }
+  return { status: 'updated', name: varName, value };
+}
+
+export function ensureKitUserEnvVars(ctx, opts = {}) {
+  const results = [ensureUserEnvVar(ctx, 'AGENT_KIT_HOME', ctx.repoRoot, opts)];
+  if (ctx.opengrepRulesDir && fs.existsSync(ctx.opengrepRulesDir)) {
+    results.push(ensureUserEnvVar(ctx, 'OPENGREP_RULES_DIR', ctx.opengrepRulesDir, opts));
+  }
+  return results;
+}
+
 function defaultProcessRunner(cmd, args, opts = {}) {
   return spawnSync(cmd, args, {
     stdio: 'inherit',
@@ -267,7 +335,7 @@ export function ensureSystemOneInstalled(
   {
     dryRun = false,
     skipPull = false,
-    skipSystemOne = false,
+    withSystemOne = false,
     runner = null,
     platform = process.platform,
     installDir = null,
@@ -278,8 +346,8 @@ export function ensureSystemOneInstalled(
   const targetDir = installDir || getEnvVar(ctx.env, 'S1_HOME') || defaultSiblingDir;
   const targetRepo = repoUrl || getEnvVar(ctx.env, 'SYSTEM_ONE_REPO') || SYSTEM_ONE_DEFAULT_REPO;
 
-  if (skipSystemOne) {
-    return { status: 'skipped', reason: 'disabled via --skip-system-one', installDir: targetDir };
+  if (!withSystemOne) {
+    return { status: 'skipped', reason: 'opt-in (pass --with-system-one to install/update)', installDir: targetDir };
   }
   if (platform !== 'win32') {
     return { status: 'skipped', reason: 'non-Windows', installDir: targetDir };
@@ -468,8 +536,15 @@ export function runDoctor(ctx, flags, { wingetRunner = null, regRunner = null, p
   }
 
   let pathResult = null;
+  let envVarResults = [];
   if ((flags.bootstrap && flags.apply) || flags.path) {
     pathResult = ensureBinInUserPath(ctx, {
+      dryRun: flags.dryRun,
+      apply: Boolean(flags.apply),
+      regRunner,
+      platform,
+    });
+    envVarResults = ensureKitUserEnvVars(ctx, {
       dryRun: flags.dryRun,
       apply: Boolean(flags.apply),
       regRunner,
@@ -491,8 +566,27 @@ export function runDoctor(ctx, flags, { wingetRunner = null, regRunner = null, p
     }
   }
 
+  const agentKitHomeRes = envVarResults.find((r) => r.name === 'AGENT_KIT_HOME');
+  let agentKitHomeValue =
+    agentKitHomeRes && (agentKitHomeRes.status === 'updated' || agentKitHomeRes.status === 'unchanged')
+      ? agentKitHomeRes.value
+      : (getEnvVar(ctx.env, 'AGENT_KIT_HOME') || '');
+  if (
+    normalizePathEntry(agentKitHomeValue) !== normalizePathEntry(ctx.repoRoot) &&
+    platform === 'win32' &&
+    (!process.env.NODE_TEST_CONTEXT || regRunner)
+  ) {
+    const q = (regRunner || defaultRegRunner)(['query', 'HKCU\\Environment', '/v', 'AGENT_KIT_HOME']);
+    if (!q.error && q.status === 0) {
+      const parsed = parseRegQueryValueOutput(q.stdout, 'AGENT_KIT_HOME');
+      if (parsed.matched && parsed.value) agentKitHomeValue = parsed.value;
+    }
+  }
+  const agentKitHomeOk = Boolean(agentKitHomeValue) && normalizePathEntry(agentKitHomeValue) === normalizePathEntry(ctx.repoRoot);
+
   const envChecks = [
     { name: 'CONTEXT7_API_KEY', required: false, ok: Boolean(ctx.context7ApiKey) },
+    { name: 'AGENT_KIT_HOME', required: false, ok: agentKitHomeOk, path: agentKitHomeValue || null },
     { name: 'opengrep-rules', required: false, ok: fs.existsSync(ctx.opengrepRulesDir), path: ctx.opengrepRulesDir },
     { name: 'agent-kit bin PATH', required: false, ok: binInUserPath, path: binDir },
   ];
@@ -504,6 +598,7 @@ export function runDoctor(ctx, flags, { wingetRunner = null, regRunner = null, p
     missingRequired: state.missingRequired,
     missingOptional: state.missingOptional,
     pathResult,
+    envVarResults,
   };
 }
 
@@ -590,12 +685,39 @@ function printSystemOneResult(s1Result, dryRun) {
   }
 }
 
+function printEnvVarResults(envVarResults, dryRun) {
+  if (!Array.isArray(envVarResults) || envVarResults.length === 0) return;
+  const prefix = dryRun ? '[dry-run] ' : '';
+  for (const r of envVarResults) {
+    if (!r || r.status === 'skipped') continue;
+    if (r.status === 'unchanged') {
+      console.log(`${prefix}User Env: ${r.name}=${r.value} already set.`);
+    } else if (r.status === 'would-set') {
+      console.log(`${prefix}User Env: would set ${r.name}=${r.value} in HKCU\\Environment.`);
+    } else if (r.status === 'updated') {
+      console.log(`User Env: set ${r.name}=${r.value} in HKCU\\Environment (open a new shell to pick up changes).`);
+    }
+  }
+}
+
+export function buildUpdateForwardArgs(flags) {
+  const forwardArgs = ['install'];
+  if (flags.harnesses.length > 0) forwardArgs.push('--harness', flags.harnesses.join(','));
+  if (flags.all) forwardArgs.push('--all');
+  if (flags.dryRun) forwardArgs.push('--dry-run');
+  if (flags.noBackup) forwardArgs.push('--no-backup');
+  if (flags.skipPull) forwardArgs.push('--skip-pull');
+  if (flags.withSystemOne) forwardArgs.push('--with-system-one');
+  if (flags.path) forwardArgs.push('--path');
+  return forwardArgs;
+}
+
 function printHelp() {
   console.log(`agent-kit CLI
 
 Usage:
-  agent-kit install   [--harness antigravity,codex,claude | --all] [--skip-system-one] [--path] [--dry-run] [--no-backup]
-  agent-kit update    [--harness antigravity,codex,claude | --all] [--skip-pull] [--skip-system-one] [--path] [--dry-run] [--no-backup]
+  agent-kit install   [--harness antigravity,codex,claude | --all] [--with-system-one] [--path] [--dry-run] [--no-backup]
+  agent-kit update    [--harness antigravity,codex,claude | --all] [--with-system-one] [--skip-pull] [--path] [--dry-run] [--no-backup]
   agent-kit doctor    [--bootstrap] [--path] [--apply] [--dry-run]
 
 Notes:
@@ -603,8 +725,8 @@ Notes:
   ~/.codex, ~/.claude/.claude.json, or CLI binaries in PATH).
   Use --all to force all 3 harnesses (e.g. on a fresh PC), or --harness <list>
   to target specific ones.
-  When installing/updating Antigravity on Windows, system-one is also cloned/updated
-  and installed via install.ps1 unless --skip-system-one is passed.
+  System One is opt-in (NOT installed or updated by default). Pass
+  --with-system-one (Windows + Antigravity) to clone/update and run install.ps1.
 `);
 }
 
@@ -622,11 +744,13 @@ export function main(argv = process.argv.slice(2)) {
     printInstallReports(reports, flags.dryRun);
     const pathResult = ensureBinInUserPath(ctx, { dryRun: flags.dryRun, apply: true });
     printPathResult(pathResult, flags.dryRun);
-    if (reports.some((r) => r.harness === 'antigravity')) {
+    const envVarResults = ensureKitUserEnvVars(ctx, { dryRun: flags.dryRun, apply: true });
+    printEnvVarResults(envVarResults, flags.dryRun);
+    if (flags.withSystemOne && reports.some((r) => r.harness === 'antigravity')) {
       const s1Result = ensureSystemOneInstalled(ctx, {
         dryRun: flags.dryRun,
         skipPull: flags.skipPull,
-        skipSystemOne: flags.skipSystemOne,
+        withSystemOne: true,
       });
       printSystemOneResult(s1Result, flags.dryRun);
     }
@@ -658,14 +782,7 @@ export function main(argv = process.argv.slice(2)) {
 
     // Re-exec the updated CLI when git pull advanced HEAD so newly pulled adapters/code run immediately
     if (headChanged) {
-      const forwardArgs = ['install'];
-      if (flags.harnesses.length > 0) forwardArgs.push('--harness', flags.harnesses.join(','));
-      if (flags.all) forwardArgs.push('--all');
-      if (flags.dryRun) forwardArgs.push('--dry-run');
-      if (flags.noBackup) forwardArgs.push('--no-backup');
-      if (flags.skipPull) forwardArgs.push('--skip-pull');
-      if (flags.skipSystemOne) forwardArgs.push('--skip-system-one');
-      if (flags.path) forwardArgs.push('--path');
+      const forwardArgs = buildUpdateForwardArgs(flags);
       const reexec = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...forwardArgs], {
         stdio: 'inherit',
         windowsHide: true,
@@ -681,11 +798,13 @@ export function main(argv = process.argv.slice(2)) {
     printInstallReports(reports, flags.dryRun);
     const pathResult = ensureBinInUserPath(ctx, { dryRun: flags.dryRun, apply: true });
     printPathResult(pathResult, flags.dryRun);
-    if (reports.some((r) => r.harness === 'antigravity')) {
+    const envVarResults = ensureKitUserEnvVars(ctx, { dryRun: flags.dryRun, apply: true });
+    printEnvVarResults(envVarResults, flags.dryRun);
+    if (flags.withSystemOne && reports.some((r) => r.harness === 'antigravity')) {
       const s1Result = ensureSystemOneInstalled(ctx, {
         dryRun: flags.dryRun,
         skipPull: flags.skipPull,
-        skipSystemOne: flags.skipSystemOne,
+        withSystemOne: true,
       });
       printSystemOneResult(s1Result, flags.dryRun);
     }
@@ -696,6 +815,7 @@ export function main(argv = process.argv.slice(2)) {
     const doc = runDoctor(ctx, flags);
     printDoctorReport(doc, flags);
     printPathResult(doc.pathResult, flags.dryRun);
+    printEnvVarResults(doc.envVarResults, flags.dryRun);
     return doc.missingRequired.length > 0 ? 1 : 0;
   }
 

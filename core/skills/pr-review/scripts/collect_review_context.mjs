@@ -26,8 +26,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadDotEnvFile } from '../../../../cli/lib/env.mjs';
 
-const OPENGREP_RULES_ROOT = 'D:\\Development\\opengrep-rules';
+const KIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 const KNOWN_TOOL_DIRS = [
   'D:\\Development\\opengrep',
   'D:\\Development\\PortableGit\\cmd',
@@ -551,8 +552,32 @@ export function classifyRiskFlags(relPath) {
   return flags;
 }
 
-function findSecurityRuleDirs(languages) {
-  if (!fs.existsSync(OPENGREP_RULES_ROOT)) return [];
+export function resolveOpengrepRulesRoot(
+  env = process.env,
+  { kitRoot = KIT_ROOT, homeDir = os.homedir(), dotEnv = null } = {},
+) {
+  const fromEnv = getEnvVarCI(env, 'OPENGREP_RULES_DIR');
+  if (typeof fromEnv === 'string' && fromEnv.trim()) {
+    return path.resolve(fromEnv.trim());
+  }
+  const fileEnv = dotEnv ?? loadDotEnvFile(path.join(kitRoot, '.env'));
+  const fromDotEnv = getEnvVarCI(fileEnv, 'OPENGREP_RULES_DIR');
+  if (typeof fromDotEnv === 'string' && fromDotEnv.trim()) {
+    return path.resolve(fromDotEnv.trim());
+  }
+  const candidates = [
+    ...(process.platform === 'win32' ? ['D:\\Development\\opengrep-rules'] : []),
+    path.join(homeDir, 'opengrep-rules'),
+    path.join(homeDir, '.opengrep-rules'),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return path.join(homeDir, 'opengrep-rules');
+}
+
+export function findSecurityRuleDirs(languages, rulesRoot = resolveOpengrepRulesRoot()) {
+  if (!rulesRoot || !fs.existsSync(rulesRoot)) return [];
   const langsToCheck = new Set();
   for (const lang of languages) {
     if (lang === 'typescript') {
@@ -584,7 +609,7 @@ function findSecurityRuleDirs(languages) {
   }
 
   for (const lang of langsToCheck) {
-    const langRoot = path.join(OPENGREP_RULES_ROOT, lang);
+    const langRoot = path.join(rulesRoot, lang);
     if (fs.existsSync(langRoot)) walk(langRoot, 0);
   }
   return dirs.sort();
@@ -1248,7 +1273,7 @@ export function partitionOpengrepFindings(
   };
 }
 
-function runOpengrep(opengrepExe, repoDir, changedFiles, changedLineRanges, env) {
+function runOpengrep(opengrepExe, repoDir, changedFiles, changedLineRanges, env, rulesRoot = resolveOpengrepRulesRoot(env)) {
   const existingFiles = changedFiles.filter((f) => f.exists && f.status !== 'D').slice(0, 50);
   if (existingFiles.length === 0) {
     return {
@@ -1261,7 +1286,7 @@ function runOpengrep(opengrepExe, repoDir, changedFiles, changedLineRanges, env)
     };
   }
   const languages = [...new Set(existingFiles.map((f) => f.language))];
-  const ruleDirs = findSecurityRuleDirs(languages);
+  const ruleDirs = findSecurityRuleDirs(languages, rulesRoot);
   if (ruleDirs.length === 0) {
     return {
       status: 'skipped',
@@ -3014,6 +3039,7 @@ function main() {
   const specContext = collectSpecContext(scanRoot, opts.spec, { baseDir: repoDir });
   const issueContext = collectGhIssueContext(scanRoot, opts.issue, env, tools.gh.available ? tools.gh.bin : null);
 
+  const opengrepRulesRoot = resolveOpengrepRulesRoot(env);
   const opengrep = opts.skipOpengrep
     ? {
         status: 'skipped',
@@ -3024,7 +3050,7 @@ function main() {
         pre_existing_summary: { total: 0, by_rule: {} },
       }
     : tools.opengrep.available
-      ? runOpengrep(tools.opengrep.bin, scanRoot, gitScope.changedFiles, gitScope.changedLineRanges, env)
+      ? runOpengrep(tools.opengrep.bin, scanRoot, gitScope.changedFiles, gitScope.changedLineRanges, env, opengrepRulesRoot)
       : {
           status: 'unavailable',
           reason: 'opengrep CLI not found in PATH',

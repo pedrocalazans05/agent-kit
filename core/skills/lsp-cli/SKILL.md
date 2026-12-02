@@ -7,7 +7,7 @@ description: >-
 
 # Stateless Symbol Outline & Snippet CLI (`lsp-ctl`)
 
-`lsp-ctl` (`C:\Users\Pedro\agent-kit\bin\lsp-ctl.cmd`) provides instant stateless symbol navigation via Universal Ctags (`< 50ms`, zero daemon) across 100+ languages.
+`lsp-ctl` (available on `PATH` after `agent-kit install`) provides instant stateless symbol navigation via Universal Ctags (`< 50ms`, zero daemon) across 100+ languages.
 
 ## Commands
 
