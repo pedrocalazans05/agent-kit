@@ -8,17 +8,23 @@ import { fileURLToPath } from 'node:url';
 
 import {
   buildCompactStdoutSummary,
+  classifyCiConfigFiles,
   collectGhIssueContext,
   collectSpecContext,
   computeRiskSummary,
   detectLanguage,
   finalizeCompilerChecks,
+  isOxlintMissingTypeAwareBackend,
+  parseActionlintJson,
   parseArgs,
   parseBiomeOutput,
   parseChangedLineRanges,
   parseCtagsJsonOutput,
   parseOxlintOutput,
+  parseOxlintPartitioned,
   parseTscOutput,
+  parseTyGitlabJson,
+  parseZizmorJson,
   partitionOpengrepFindings,
   redactSecretsInDiff,
   validateGhIssueNumber,
@@ -536,5 +542,216 @@ describe('collect_review_context CLI integration on synthetic git repo', () => {
       [],
     );
     assert.equal(errRes.status, 'error');
+  });
+
+  it('classifyCiConfigFiles and zizmor/actionlint/ty/oxlint-partitioned parsers distinguish findings from crashes', () => {
+    const ci = classifyCiConfigFiles([
+      { path: '.github/workflows/ci.yml', status: 'M' },
+      { path: '.github/actions/setup/action.yaml', status: 'A' },
+      { path: '.github/dependabot.yml', status: 'M' },
+      { path: '.github/workflows/deleted.yml', status: 'D' },
+      { path: 'src/index.ts', status: 'M' },
+    ]);
+    assert.deepEqual(ci.workflowFiles, ['.github/workflows/ci.yml']);
+    assert.deepEqual(ci.zizmorFiles, [
+      '.github/workflows/ci.yml',
+      '.github/actions/setup/action.yaml',
+      '.github/dependabot.yml',
+    ]);
+
+    assert.equal(
+      isOxlintMissingTypeAwareBackend('Failed to find type-aware linter executable. You may need to add `oxlint-tsgolint`'),
+      true,
+    );
+    assert.equal(isOxlintMissingTypeAwareBackend('caller.ts:2:5: Type error [Error/typescript(TS2345)]'), false);
+
+    const oxPart = parseOxlintPartitioned(
+      'lib.ts:1:1: Unused [Warning/no-unused]\ncaller.ts:2:22: Bad arg [Error/typescript(TS2345)]',
+      (p) => p.includes('lib.ts'),
+    );
+    assert.equal(oxPart.all.length, 2);
+    assert.equal(oxPart.inDiff.length, 1);
+    assert.equal(oxPart.outside.length, 1);
+    assert.equal(oxPart.outside[0].severity, 'error');
+
+    // Zizmor: prefers Primary location over Hidden enclosing block, distinguishes findings from crashes
+    const zizFindings = parseZizmorJson(
+      JSON.stringify([
+        {
+          ident: 'dangerous-triggers',
+          desc: 'insecure trigger',
+          determinations: { severity: 'High' },
+          locations: [
+            { symbolic: { kind: 'Hidden', key: { Local: { verbatim_path: '.github/workflows/ci.yml' } } }, concrete: { location: { start_point: { row: 0 } } } },
+            { symbolic: { kind: 'Primary', key: { Local: { verbatim_path: '.github/workflows/ci.yml' } } }, concrete: { location: { start_point: { row: 7 } } } },
+          ],
+        },
+      ]),
+      false,
+    );
+    assert.equal(zizFindings.validJson, true);
+    assert.equal(zizFindings.diagnostics.length, 1);
+    assert.equal(zizFindings.diagnostics[0].severity, 'error');
+    assert.match(zizFindings.diagnostics[0].message, /\.github\/workflows\/ci\.yml:8: \[High\] dangerous-triggers/);
+    assert.equal(parseZizmorJson('', false).validJson, false);
+    assert.equal(parseZizmorJson('not json', false).validJson, false);
+    assert.equal(parseZizmorJson('[]', true).validJson, true);
+
+    // Actionlint: valid JSON findings vs crash
+    const actFindings = parseActionlintJson(
+      JSON.stringify([{ filepath: '.github/workflows/ci.yml', line: 8, column: 24, kind: 'expression', message: 'untrusted input' }]),
+      false,
+    );
+    assert.equal(actFindings.validJson, true);
+    assert.equal(actFindings.diagnostics.length, 1);
+    assert.match(actFindings.diagnostics[0].message, /\[expression\] untrusted input/);
+    assert.equal(parseActionlintJson('', false).validJson, false);
+    assert.equal(parseActionlintJson('', true).validJson, true);
+
+    // ty GitLab JSON: valid findings partitioned into inDiff/outside vs crash
+    const tyFindings = parseTyGitlabJson(
+      JSON.stringify([
+        { check_name: 'invalid-argument-type', description: 'bad arg in diff', severity: 'major', location: { path: 'app.py', positions: { begin: { line: 3, column: 10 } } } },
+        { check_name: 'invalid-argument-type', description: 'bad arg outside', severity: 'major', location: { path: 'caller.py', positions: { begin: { line: 5, column: 2 } } } },
+      ]),
+      (p) => p.includes('app.py'),
+      false,
+    );
+    assert.equal(tyFindings.validJson, true);
+    assert.equal(tyFindings.inDiff.length, 1);
+    assert.equal(tyFindings.outside.length, 1);
+    assert.equal(parseTyGitlabJson('', false).validJson, false);
+    assert.equal(parseTyGitlabJson('[]', true).validJson, true);
+  });
+
+  it('runs oxlint --type-aware --type-check (cross-file, no warning crowd-out or duplicate JS), zizmor, actionlint, and ty when available', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reviewer-checks-e2e-'));
+    const git = (cwd, args) => {
+      const r = spawnSync('git', args, { cwd, encoding: 'utf8', shell: false });
+      assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+    };
+    const isExeAvailable = (name) => {
+      const probe = spawnSync(
+        process.platform === 'win32' ? 'where.exe' : 'which',
+        [name],
+        { encoding: 'utf8', shell: false, windowsHide: true },
+      );
+      if (probe.status === 0) return true;
+      if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+        const wingetRoot = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages');
+        try {
+          for (const dir of fs.readdirSync(wingetRoot)) {
+            if (!dir.toLowerCase().includes(name.toLowerCase())) continue;
+            const full = path.join(wingetRoot, dir);
+            if (fs.existsSync(path.join(full, `${name}.exe`))) return true;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (process.platform === 'win32' && process.env.APPDATA) {
+        if (fs.existsSync(path.join(process.env.APPDATA, 'npm', `${name}.cmd`))) return true;
+      }
+      return false;
+    };
+
+    const hasOxlintTypeAware = isExeAvailable('oxlint') && isExeAvailable('tsgolint');
+    const hasZizmor = isExeAvailable('zizmor');
+    const hasActionlint = isExeAvailable('actionlint');
+    const hasTy = isExeAvailable('ty');
+
+    try {
+      git(tmpDir, ['init', '-b', 'main']);
+      git(tmpDir, ['config', 'user.email', 'test@example.com']);
+      git(tmpDir, ['config', 'user.name', 'Test User']);
+
+      fs.writeFileSync(path.join(tmpDir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true } }), 'utf8');
+      // 12 untouched JS files with pre-existing unused-var warnings to verify they never crowd out TS cross-file errors
+      for (let i = 1; i <= 12; i++) {
+        const idx = String(i).padStart(2, '0');
+        fs.writeFileSync(path.join(tmpDir, `a_${idx}.js`), `const unused_${idx} = ${i};\n`, 'utf8');
+      }
+      fs.writeFileSync(path.join(tmpDir, 'changed.js'), 'export const keep = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'lib.ts'), 'export function foo(a: string): string { return a; }\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'z_caller.ts'), 'import { foo } from "./lib";\nexport const x = foo("ok");\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'app.py'), 'def add(a: int, b: int) -> int:\n    return a + b\n', 'utf8');
+      git(tmpDir, ['add', '.']);
+      git(tmpDir, ['commit', '-m', 'init']);
+
+      // Break lib.ts signature (z_caller.ts untouched!), touch changed.js with 1 warning, add insecure workflow + dependabot, and break app.py types
+      fs.writeFileSync(path.join(tmpDir, 'lib.ts'), 'export function foo(a: number): number { return a + 1; }\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'changed.js'), 'const unusedChanged = 1;\nexport const keep = 2;\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'app.py'), 'def add(a: int, b: int) -> int:\n    return a + b\nval: int = add("bad", 1)\n', 'utf8');
+      fs.mkdirSync(path.join(tmpDir, '.github', 'workflows'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, '.github', 'workflows', 'ci.yml'),
+        'name: CI\non: pull_request_target\npermissions: write-all\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo "${{ github.event.pull_request.title }}"\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, '.github', 'dependabot.yml'),
+        'version: 2\nupdates:\n  - package-ecosystem: npm\n    directory: "/"\n    schedule:\n      interval: daily\n',
+        'utf8',
+      );
+
+      const res = spawnSync(
+        process.execPath,
+        [SCRIPT_PATH, '--repo', tmpDir, '--mode', 'working', '--skip-opengrep', '--skip-trivy'],
+        { encoding: 'utf8', shell: false, timeout: 45000 },
+      );
+      assert.equal(res.status, 0, `collector failed: ${res.stderr}`);
+      const summary = JSON.parse(res.stdout);
+      const cc = summary.compiler_checks;
+      const toolNames = (cc.checks || []).map((c) => c.tool);
+
+      if (hasOxlintTypeAware) {
+        assert.ok(toolNames.includes('oxlint --type-aware --type-check'), `Expected unified oxlint check, got: ${toolNames}`);
+        assert.ok(!toolNames.includes('oxlint'), 'Should not re-run plain oxlint after repo-wide type-aware pass');
+        assert.ok(!toolNames.includes('tsc --noEmit'), 'Should skip redundant tsc --noEmit when oxlint --type-check ran');
+        const changedJsDiags = (cc.in_diff_diagnostics || []).filter((d) => d.tool === 'oxlint' && /changed\.js/.test(d.message));
+        assert.equal(changedJsDiags.length, 1, 'changed.js should appear once (no duplicate oxlint diagnostics)');
+        assert.ok(
+          (cc.cross_file_diagnostics || []).some((d) => d.tool === 'oxlint' && /z_caller\.ts/.test(d.message)),
+          'oxlint --type-check must catch cross-file z_caller.ts error even with 12 untouched JS warning files',
+        );
+      }
+      if (hasZizmor) {
+        assert.ok(toolNames.includes('zizmor --offline'), `Expected zizmor check, got: ${toolNames}`);
+        assert.ok((cc.in_diff_diagnostics || []).some((d) => d.tool === 'zizmor'));
+      }
+      if (hasActionlint) {
+        assert.ok(toolNames.includes('actionlint'), `Expected actionlint check, got: ${toolNames}`);
+        assert.ok((cc.in_diff_diagnostics || []).some((d) => d.tool === 'actionlint'));
+      }
+      if (hasTy) {
+        assert.ok(toolNames.includes('ty check'), `Expected ty check, got: ${toolNames}`);
+        assert.ok((cc.in_diff_diagnostics || []).some((d) => d.tool === 'ty'));
+      }
+
+      // Clean TS-only edit with 12 untouched warning files must keep oxlint --type-aware --type-check ok: true
+      if (hasOxlintTypeAware) {
+        fs.rmSync(path.join(tmpDir, '.github'), { recursive: true, force: true });
+        git(tmpDir, ['checkout', '--', 'changed.js', 'app.py']);
+        fs.writeFileSync(path.join(tmpDir, 'lib.ts'), 'export function foo(a: string): string { return `${a}!`; }\n', 'utf8');
+        const cleanRes = spawnSync(
+          process.execPath,
+          [SCRIPT_PATH, '--repo', tmpDir, '--mode', 'working', '--skip-opengrep', '--skip-trivy'],
+          { encoding: 'utf8', shell: false, timeout: 45000 },
+        );
+        assert.equal(cleanRes.status, 0, `clean collector failed: ${cleanRes.stderr}`);
+        const cleanSummary = JSON.parse(cleanRes.stdout);
+        const oxCheck = (cleanSummary.compiler_checks.checks || []).find((c) => c.tool === 'oxlint --type-aware --type-check');
+        assert.ok(oxCheck, 'Expected oxlint --type-aware --type-check on clean TS diff');
+        assert.equal(oxCheck.ok, true, 'Untouched pre-existing JS warnings must not mark a clean TS diff ok: false');
+        assert.equal(oxCheck.total_diagnostics, 0, 'Untouched pre-existing JS warnings must not inflate total_diagnostics');
+        assert.equal(
+          (cleanSummary.compiler_checks.cross_file_diagnostics || []).filter((d) => d.tool === 'oxlint').length,
+          0,
+          'Untouched pre-existing JS warnings must not enter oxlint cross_file_diagnostics',
+        );
+      }
+    } finally {
+      rmDirSafe(tmpDir);
+    }
   });
 });

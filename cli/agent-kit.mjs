@@ -23,12 +23,16 @@ export const DOCTOR_TOOLS = [
   { name: 'tokei', required: false, installWin: 'winget install XAMPPRocky.tokei' },
   { name: 'biome', required: false, installWin: 'winget install biomejs.biome' },
   { name: 'oxlint', required: false, installWin: 'npm install -g oxlint' },
+  { name: 'tsgolint', required: false, installWin: 'npm install -g oxlint-tsgolint' },
   { name: 'jq', required: false, installWin: 'winget install jqlang.jq' },
   { name: 'yq', required: false, installWin: 'winget install MikeFarah.yq' },
   { name: 'ast-grep', required: false, installWin: 'winget install ast-grep.ast-grep' },
   { name: 'ctags', required: false, installWin: 'winget install UniversalCtags.Ctags' },
   { name: 'trivy', required: false, installWin: 'winget install AquaSecurity.Trivy' },
   { name: 'opengrep', required: false, installWin: 'https://github.com/opengrep/opengrep/releases' },
+  { name: 'zizmor', required: false, installWin: 'winget install zizmor.zizmor' },
+  { name: 'actionlint', required: false, installWin: 'winget install rhysd.actionlint' },
+  { name: 'ty', required: false, installWin: 'winget install astral-sh.ty' },
   { name: 'uv', required: false, installWin: 'winget install astral-sh.uv' },
 ];
 

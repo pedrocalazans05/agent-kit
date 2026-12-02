@@ -49,7 +49,7 @@ const GIT_SAFE_PREFIX = [
   'diff.external=',
 ];
 
-const WINGET_PKG_PATTERN = /^(AquaSecurity\.Trivy|BurntSushi\.ripgrep|ast-grep\.ast-grep|jqlang\.jq|sharkdp\.hyperfine|UniversalCtags\.Ctags|Wilfred\.difftastic|nextest\.cargo-nextest|Mozilla\.sccache|astral-sh\.uv|XAMPPRocky\.tokei|biomejs\.biome)/i;
+const WINGET_PKG_PATTERN = /^(AquaSecurity\.Trivy|BurntSushi\.ripgrep|ast-grep\.ast-grep|jqlang\.jq|sharkdp\.hyperfine|UniversalCtags\.Ctags|Wilfred\.difftastic|nextest\.cargo-nextest|Mozilla\.sccache|astral-sh\.uv|XAMPPRocky\.tokei|biomejs\.biome|zizmor\.zizmor|rhysd\.actionlint|astral-sh\.ty)/i;
 
 const SPEC_MAX_BYTES = 16384;
 const SPEC_MAX_CHARS = 8000;
@@ -1735,21 +1735,152 @@ export function parseBiomeOutput(output, matchesChangedFile = null) {
   return diagnostics;
 }
 
-export function parseOxlintOutput(output, matchesChangedFile = null) {
+export function parseOxlintPartitioned(output, matchesChangedFile = null) {
   const clean = stripAnsiSimple(output);
-  const diagnostics = [];
+  const all = [];
+  const inDiff = [];
+  const outside = [];
   for (const rawLine of clean.split(/\r?\n/)) {
     const line = rawLine.trim();
     const m = /^(.+?):(\d+):(\d+):\s*(.+)$/.exec(line);
     if (!m) continue;
-    if (matchesChangedFile && !matchesChangedFile(m[1])) continue;
-    diagnostics.push({
+    const entry = {
       tool: 'oxlint',
       severity: /\[Error(?:\/|\])/i.test(m[4]) ? 'error' : 'warning',
       message: line.slice(0, 300),
-    });
+    };
+    all.push(entry);
+    if (!matchesChangedFile || matchesChangedFile(m[1])) {
+      inDiff.push(entry);
+    } else {
+      outside.push(entry);
+    }
   }
-  return diagnostics;
+  return { all, inDiff, outside };
+}
+
+export function parseOxlintOutput(output, matchesChangedFile = null) {
+  return parseOxlintPartitioned(output, matchesChangedFile).inDiff;
+}
+
+export function isOxlintMissingTypeAwareBackend(output) {
+  return /Failed to find type-aware linter executable/i.test(String(output || ''));
+}
+
+export function classifyCiConfigFiles(changedFiles) {
+  const existing = (changedFiles || []).filter((f) => f.status !== 'D');
+  const workflowFiles = [];
+  const zizmorFiles = [];
+  for (const f of existing) {
+    const norm = normalizeRelPath(f.path);
+    const isWorkflow = /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(norm);
+    const isCompositeAction = /^\.github\/actions\/.+\/action\.ya?ml$/i.test(norm);
+    const isDependabot = /^\.github\/dependabot\.ya?ml$/i.test(norm);
+    if (isWorkflow) workflowFiles.push(f.path);
+    if (isWorkflow || isCompositeAction || isDependabot) zizmorFiles.push(f.path);
+  }
+  return { workflowFiles, zizmorFiles };
+}
+
+export function parseZizmorJson(stdout, ok = false) {
+  const raw = String(stdout || '').trim();
+  if (!raw) {
+    return ok ? { validJson: true, diagnostics: [] } : { validJson: false, diagnostics: [] };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { validJson: false, diagnostics: [] };
+  }
+  if (!Array.isArray(parsed)) {
+    return { validJson: false, diagnostics: [] };
+  }
+  const diagnostics = parsed.map((item) => {
+    const loc = Array.isArray(item.locations)
+      ? (item.locations.find((l) => l?.symbolic?.kind === 'Primary') || item.locations[0])
+      : null;
+    const file = loc?.symbolic?.key?.Local?.verbatim_path || '';
+    const row = loc?.concrete?.location?.start_point?.row;
+    const rawSev = String(item.determinations?.severity || 'Medium');
+    const severity = /^(high|medium|critical)$/i.test(rawSev) ? 'error' : 'warning';
+    const locPrefix = file ? `${file}${typeof row === 'number' ? `:${row + 1}` : ''}: ` : '';
+    const ident = item.ident || 'zizmor';
+    const desc = item.desc || '';
+    return {
+      tool: 'zizmor',
+      severity,
+      message: `${locPrefix}[${rawSev}] ${ident}${desc ? ` - ${desc}` : ''}`.slice(0, 300),
+    };
+  });
+  return { validJson: true, diagnostics };
+}
+
+export function parseActionlintJson(stdout, ok = false) {
+  const raw = String(stdout || '').trim();
+  if (!raw) {
+    return ok ? { validJson: true, diagnostics: [] } : { validJson: false, diagnostics: [] };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { validJson: false, diagnostics: [] };
+  }
+  if (!Array.isArray(parsed)) {
+    return { validJson: false, diagnostics: [] };
+  }
+  const diagnostics = parsed.map((item) => {
+    const loc = `${item.filepath || ''}:${item.line ?? '?'}:${item.column ?? '?'}`;
+    const kind = item.kind ? `[${item.kind}] ` : '';
+    return {
+      tool: 'actionlint',
+      severity: 'error',
+      message: `${loc}: ${kind}${item.message || ''}`.slice(0, 300),
+    };
+  });
+  return { validJson: true, diagnostics };
+}
+
+export function parseTyGitlabJson(stdout, matchesChangedFile = null, ok = false) {
+  const raw = String(stdout || '').trim();
+  if (!raw) {
+    return ok
+      ? { validJson: true, all: [], inDiff: [], outside: [] }
+      : { validJson: false, all: [], inDiff: [], outside: [] };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { validJson: false, all: [], inDiff: [], outside: [] };
+  }
+  if (!Array.isArray(parsed)) {
+    return { validJson: false, all: [], inDiff: [], outside: [] };
+  }
+  const all = [];
+  const inDiff = [];
+  const outside = [];
+  for (const item of parsed) {
+    const file = item.location?.path || '';
+    const line = item.location?.positions?.begin?.line;
+    const col = item.location?.positions?.begin?.column;
+    const sev = /^(blocker|critical|major)$/i.test(String(item.severity || '')) ? 'error' : 'warning';
+    const locPrefix = file ? `${file}${line ? `:${line}` : ''}${col ? `:${col}` : ''}: ` : '';
+    const desc = item.description || item.check_name || 'ty diagnostic';
+    const entry = {
+      tool: 'ty',
+      severity: sev,
+      message: `${locPrefix}${desc}`.slice(0, 300),
+    };
+    all.push(entry);
+    if (!matchesChangedFile || matchesChangedFile(file)) {
+      inDiff.push(entry);
+    } else {
+      outside.push(entry);
+    }
+  }
+  return { validJson: true, all, inDiff, outside };
 }
 
 export function parseTscOutput(output, matchesChangedFile = null) {
@@ -1880,7 +2011,7 @@ function runCompilerChecks(repoDir, changedFiles, env) {
     }
   }
 
-  // 2. Python: ruff check on changed .py files
+  // 2. Python: ruff check on changed .py files + ty check repo-wide (catches cross-file type breakage)
   if (langs.has('python')) {
     const ruffExe = resolveTrustedExecutable('ruff', env);
     const pyFiles = existingChanged.filter((f) => f.language === 'python').map((f) => f.path);
@@ -1905,6 +2036,50 @@ function runCompilerChecks(repoDir, changedFiles, env) {
         inDiffDiagnostics.push({ tool: 'ruff', severity: 'warning', message: d.slice(0, 300) });
       }
       pushFallbackErrorIfNeeded('ruff', res, diagLines.length);
+    }
+
+    const tyExe = resolveTrustedExecutable('ty', env);
+    if (tyExe && pyFiles.length > 0) {
+      const res = runCmd(tyExe, ['check', '--output-format', 'gitlab', '--color', 'never'], {
+        cwd: repoDir,
+        env,
+        timeoutMs: 30000,
+      });
+      const parsed = parseTyGitlabJson(res.stdout, matchesChangedFile, res.ok);
+      if (parsed.validJson) {
+        const outsideErrors = parsed.outside.filter((d) => d.severity === 'error');
+        const outsideToReport =
+          outsideErrors.length > 0
+            ? outsideErrors.slice(0, 10)
+            : (!res.ok && parsed.inDiff.length === 0 ? parsed.outside.slice(0, 10) : []);
+        const relevantTotal = parsed.inDiff.length + outsideToReport.length;
+        checks.push({
+          tool: 'ty check',
+          ok: res.ok && parsed.inDiff.every((d) => d.severity !== 'error') && outsideErrors.length === 0,
+          duration_ms: res.durationMs,
+          total_diagnostics: relevantTotal,
+          in_diff_count: parsed.inDiff.length,
+          ...(outsideToReport.length > 0 ? { cross_file_count: outsideToReport.length } : {}),
+          ...(res.error ? { error: res.error } : {}),
+        });
+        for (const d of parsed.inDiff.slice(0, 30)) {
+          inDiffDiagnostics.push(d);
+        }
+        for (const d of outsideToReport) {
+          crossFileDiagnostics.push(d);
+        }
+      } else {
+        const detail = stripAnsiSimple(res.error || res.stderr || res.stdout || `exit ${res.status}`).trim();
+        checks.push({
+          tool: 'ty check',
+          ok: false,
+          duration_ms: res.durationMs,
+          total_diagnostics: 0,
+          in_diff_count: 0,
+          error: (detail || `ty exited ${res.status} without valid JSON`).slice(0, 300),
+        });
+        pushFallbackErrorIfNeeded('ty', res, 0);
+      }
     }
   }
 
@@ -1966,17 +2141,76 @@ function runCompilerChecks(repoDir, changedFiles, env) {
     }
   }
 
-  // 5. Oxlint: oxlint on changed JS/TS files
+  // 5. Oxlint (unified type-aware + type-check on repo when TS + tsconfig.json, fail-closed fallback to plain oxlint + tsc)
   const jsTsFiles = existingChanged
     .filter((f) => /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts)$/i.test(f.path))
     .map((f) => f.path);
-  if (jsTsFiles.length > 0) {
+  const tsFiles = existingChanged
+    .filter((f) => /\.(ts|tsx|mts|cts)$/i.test(f.path))
+    .map((f) => f.path);
+  const hasTsConfig = fs.existsSync(path.join(repoDir, 'tsconfig.json'));
+  let tsCheckedByOxlint = false;
+
+  if (tsFiles.length > 0 && hasTsConfig) {
+    const oxlintTypeCmd = resolveJsToolCommand('oxlint', repoDir, env, {
+      allowLocalNodeModules: true,
+      extraArgs: ['--type-aware', '--type-check', '--format', 'unix', '.'],
+    });
+    if (oxlintTypeCmd) {
+      const args = [...oxlintTypeCmd.prefixArgs, '--type-aware', '--type-check', '--format', 'unix', '.'];
+      const res = runCmd(oxlintTypeCmd.command, args, { cwd: repoDir, env, timeoutMs: 45000 });
+      const combined = `${res.stdout}\n${res.stderr}`;
+      const parsed = parseOxlintPartitioned(combined, matchesChangedFile);
+      const missingBackend = isOxlintMissingTypeAwareBackend(combined);
+      // Fail-closed: if backend is missing, fall back cleanly to plain oxlint + tsc;
+      // if backend is present but oxlint crashed with 0 parsed diagnostics, surface the error rather than masking it.
+      if (!missingBackend && (res.ok || parsed.all.length > 0)) {
+        tsCheckedByOxlint = true;
+        const outsideErrors = parsed.outside.filter((d) => d.severity === 'error');
+        const outsideToReport =
+          outsideErrors.length > 0
+            ? outsideErrors.slice(0, 10)
+            : (!res.ok && parsed.inDiff.length === 0 ? parsed.outside.slice(0, 10) : []);
+        const relevantTotal = parsed.inDiff.length + outsideToReport.length;
+        checks.push({
+          tool: 'oxlint --type-aware --type-check',
+          ok: res.ok && parsed.inDiff.every((d) => d.severity !== 'error') && outsideErrors.length === 0,
+          duration_ms: res.durationMs,
+          total_diagnostics: relevantTotal,
+          in_diff_count: parsed.inDiff.length,
+          ...(outsideToReport.length > 0 ? { cross_file_count: outsideToReport.length } : {}),
+          ...(res.error ? { error: res.error } : {}),
+        });
+        for (const d of parsed.inDiff.slice(0, 30)) {
+          inDiffDiagnostics.push(d);
+        }
+        for (const d of outsideToReport) {
+          crossFileDiagnostics.push(d);
+        }
+      } else if (!missingBackend && !res.ok) {
+        const detail = stripAnsiSimple(res.error || res.stderr || res.stdout || `exit ${res.status}`).trim();
+        checks.push({
+          tool: 'oxlint --type-aware --type-check',
+          ok: false,
+          duration_ms: res.durationMs,
+          total_diagnostics: 0,
+          in_diff_count: 0,
+          error: (detail || `oxlint --type-aware failed with exit ${res.status}`).slice(0, 300),
+        });
+        pushFallbackErrorIfNeeded('oxlint', res, 0);
+      }
+    }
+  }
+
+  // Repo-wide `oxlint --type-aware --type-check .` already lints all JS/TS files; avoid duplicate pass when it ran.
+  const plainOxlintTargets = tsCheckedByOxlint ? [] : jsTsFiles;
+  if (plainOxlintTargets.length > 0) {
     const oxlintCmd = resolveJsToolCommand('oxlint', repoDir, env, {
       allowLocalNodeModules: true,
-      extraArgs: ['--format', 'unix', ...jsTsFiles],
+      extraArgs: ['--format', 'unix', ...plainOxlintTargets],
     });
     if (oxlintCmd) {
-      const args = [...oxlintCmd.prefixArgs, '--format', 'unix', ...jsTsFiles];
+      const args = [...oxlintCmd.prefixArgs, '--format', 'unix', ...plainOxlintTargets];
       const res = runCmd(oxlintCmd.command, args, { cwd: repoDir, env, timeoutMs: 20000 });
       const diags = parseOxlintOutput(`${res.stdout}\n${res.stderr}`, matchesChangedFile);
       checks.push({
@@ -1994,8 +2228,8 @@ function runCompilerChecks(repoDir, changedFiles, env) {
     }
   }
 
-  // 6. TypeScript: tsc --noEmit when tsconfig.json exists and TS files changed
-  if (langs.has('typescript') && fs.existsSync(path.join(repoDir, 'tsconfig.json'))) {
+  // 6. TypeScript fallback: tsc --noEmit when tsconfig.json exists, TS files changed, and oxlint type-check did not run
+  if (langs.has('typescript') && hasTsConfig && !tsCheckedByOxlint) {
     const tscCmd = resolveJsToolCommand('tsc', repoDir, env, { allowLocalNodeModules: true });
     if (tscCmd) {
       const args = [...tscCmd.prefixArgs, '--noEmit', '--pretty', 'false'];
@@ -2019,6 +2253,80 @@ function runCompilerChecks(repoDir, changedFiles, env) {
         }
       }
       pushFallbackErrorIfNeeded('tsc', res, parsed.all.length);
+    }
+  }
+
+  // 7. GitHub Actions / CI security & lint: zizmor (workflows + composite actions + dependabot) & actionlint (workflows only)
+  const { workflowFiles, zizmorFiles } = classifyCiConfigFiles(existingChanged);
+  if (zizmorFiles.length > 0) {
+    const zizmorExe = resolveTrustedExecutable('zizmor', env);
+    if (zizmorExe) {
+      const res = runCmd(zizmorExe, ['--offline', '--format', 'json', ...zizmorFiles], {
+        cwd: repoDir,
+        env,
+        timeoutMs: 25000,
+      });
+      const parsed = parseZizmorJson(res.stdout, res.ok);
+      if (parsed.validJson) {
+        checks.push({
+          tool: 'zizmor --offline',
+          ok: res.ok && parsed.diagnostics.length === 0,
+          duration_ms: res.durationMs,
+          total_diagnostics: parsed.diagnostics.length,
+          in_diff_count: parsed.diagnostics.length,
+          ...(res.error ? { error: res.error } : {}),
+        });
+        for (const d of parsed.diagnostics.slice(0, 30)) {
+          inDiffDiagnostics.push(d);
+        }
+      } else {
+        const detail = stripAnsiSimple(res.error || res.stderr || res.stdout || `exit ${res.status}`).trim();
+        checks.push({
+          tool: 'zizmor --offline',
+          ok: false,
+          duration_ms: res.durationMs,
+          total_diagnostics: 0,
+          in_diff_count: 0,
+          error: (detail || `zizmor exited ${res.status} without valid JSON`).slice(0, 300),
+        });
+        pushFallbackErrorIfNeeded('zizmor', res, 0);
+      }
+    }
+  }
+
+  if (workflowFiles.length > 0) {
+    const actionlintExe = resolveTrustedExecutable('actionlint', env);
+    if (actionlintExe) {
+      const res = runCmd(actionlintExe, ['-format', '{{json .}}', ...workflowFiles], {
+        cwd: repoDir,
+        env,
+        timeoutMs: 20000,
+      });
+      const parsed = parseActionlintJson(res.stdout, res.ok);
+      if (parsed.validJson) {
+        checks.push({
+          tool: 'actionlint',
+          ok: res.ok && parsed.diagnostics.length === 0,
+          duration_ms: res.durationMs,
+          total_diagnostics: parsed.diagnostics.length,
+          in_diff_count: parsed.diagnostics.length,
+          ...(res.error ? { error: res.error } : {}),
+        });
+        for (const d of parsed.diagnostics.slice(0, 30)) {
+          inDiffDiagnostics.push(d);
+        }
+      } else {
+        const detail = stripAnsiSimple(res.error || res.stderr || res.stdout || `exit ${res.status}`).trim();
+        checks.push({
+          tool: 'actionlint',
+          ok: false,
+          duration_ms: res.durationMs,
+          total_diagnostics: 0,
+          in_diff_count: 0,
+          error: (detail || `actionlint exited ${res.status} without valid JSON`).slice(0, 300),
+        });
+        pushFallbackErrorIfNeeded('actionlint', res, 0);
+      }
     }
   }
 
