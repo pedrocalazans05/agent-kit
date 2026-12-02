@@ -25,7 +25,7 @@ When working with external libraries, SDKs, or version-sensitive APIs:
 
 ## Execution & Handoff
 
-- Follow the project's `tooling` rules: use `lsp-ctl outline`/`snippet` before reading large files, use `compact-run -- <cmd>` for verbose builds/tests, run native typecheckers/linters/tests after edits, and remove scratch artifacts before finishing. Commit or push only when requested.
+- Follow the project's `tooling` rules: use `lsp-ctl outline`/`snippet` before reading large files, use `rtk` on natively supported verbose commands, run native typecheckers/linters/tests after edits, and remove scratch artifacts before finishing. Commit or push only when requested.
 - **Review handoff:** skip the collector on trivial 1-file/docs edits with no contract/security surface. Otherwise run `node C:\Users\Pedro\agent-kit\core\skills\pr-review\scripts\collect_review_context.mjs --repo . --mode working` to inspect `risk_summary`. Never spawn `reviewer` from inside `dev`; return a factual **Handoff Packet** so the caller can invoke `reviewer` from clean context when warranted.
 
 ## Final Report

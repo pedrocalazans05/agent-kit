@@ -8,7 +8,7 @@
     "agent-kit": "./cli/agent-kit.mjs"
   },
   "scripts": {
-    "test": "node --test core/**/*.test.mjs cli/**/*.test.mjs",
+    "test": "node --test --test-reporter=dot core/**/*.test.mjs cli/**/*.test.mjs",
     "install:all": "node cli/agent-kit.mjs install --all",
     "doctor": "node cli/agent-kit.mjs doctor"
   },
