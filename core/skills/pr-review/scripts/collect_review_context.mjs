@@ -1842,6 +1842,177 @@ export function parseActionlintJson(stdout, ok = false) {
   return { validJson: true, diagnostics };
 }
 
+export function resolveLocalNodeBin(cmdName, repoDir) {
+  if (!repoDir) return null;
+  const absRepo = path.resolve(repoDir);
+  const binDir = path.join(absRepo, 'node_modules', '.bin');
+  const nmRoot = path.resolve(absRepo, 'node_modules').toLowerCase() + path.sep;
+  if (process.platform === 'win32') {
+    const cmdShim = path.join(binDir, `${cmdName}.cmd`);
+    try {
+      if (!fs.existsSync(cmdShim) || !fs.statSync(cmdShim).isFile()) return null;
+      // Only execute unwrapped JS strictly confined inside <repo>/node_modules/ (never fall back to cmd.exe for repo-local shims)
+      const jsTarget = tryUnwrapNpmCmdShim(cmdShim);
+      if (jsTarget && path.resolve(jsTarget).toLowerCase().startsWith(nmRoot)) {
+        return { command: process.execPath, prefixArgs: [jsTarget], display: cmdShim };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  const posixBin = path.join(binDir, cmdName);
+  try {
+    if (fs.existsSync(posixBin) && fs.statSync(posixBin).isFile()) {
+      return { command: posixBin, prefixArgs: [], display: posixBin };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function shouldRunKnip(changedFiles) {
+  return (changedFiles || []).some((f) => {
+    if (f.status === 'D') return false;
+    const norm = normalizeRelPath(f.path);
+    return /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts)$/i.test(norm) || /(?:^|\/)package\.json$/i.test(norm);
+  });
+}
+
+export function parseKnipJson(stdout, matchesChangedFile = null, ok = false) {
+  const raw = String(stdout || '').trim();
+  if (!raw) {
+    return ok
+      ? { validJson: true, inDiff: [], preExistingCount: 0 }
+      : { validJson: false, inDiff: [], preExistingCount: 0 };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { validJson: false, inDiff: [], preExistingCount: 0 };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { validJson: false, inDiff: [], preExistingCount: 0 };
+  }
+  const hasKnipKeys = Array.isArray(parsed.issues) || Array.isArray(parsed.files);
+  if (!hasKnipKeys) {
+    return { validJson: false, inDiff: [], preExistingCount: 0 };
+  }
+
+  const inDiff = [];
+  let preExistingCount = 0;
+
+  const isInDiff = (file) => !matchesChangedFile || matchesChangedFile(String(file || ''));
+
+  // Knip v5 root-level `files: string[]`
+  for (const file of Array.isArray(parsed.files) ? parsed.files : []) {
+    if (typeof file !== 'string' || !file) continue;
+    if (isInDiff(file)) {
+      inDiff.push({
+        tool: 'knip',
+        severity: 'warning',
+        message: `${file}: [knip/files] unused file`.slice(0, 300),
+      });
+    } else {
+      preExistingCount++;
+    }
+  }
+
+  // Supports both Knip v5 and v6 issue categories
+  const listCategories = [
+    'files',
+    'dependencies',
+    'devDependencies',
+    'optionalPeerDependencies',
+    'unlisted',
+    'binaries',
+    'unresolved',
+    'exports',
+    'types',
+    'nsExports',
+    'nsTypes',
+    'subpaths',
+    'namespaceMembers',
+    'catalog',
+    'catalogReferences',
+  ];
+  const memberCategories = ['enumMembers', 'classMembers'];
+
+  for (const issue of Array.isArray(parsed.issues) ? parsed.issues : []) {
+    if (!issue || typeof issue !== 'object') continue;
+    const file = String(issue.file || '');
+    const matched = isInDiff(file);
+
+    const record = (cat, name, line) => {
+      if (matched) {
+        const loc = line ? `${file}:${line}` : file;
+        inDiff.push({
+          tool: 'knip',
+          severity: 'warning',
+          message: `${loc}: [knip/${cat}] ${name}`.slice(0, 300),
+        });
+      } else {
+        preExistingCount++;
+      }
+    };
+
+    const formatItemName = (cat, it) => {
+      if (cat === 'files') return 'unused file';
+      if (typeof it === 'string') return it;
+      const base = it?.name || it?.symbol || 'unused';
+      return it?.namespace ? `${it.namespace}.${base}` : base;
+    };
+
+    for (const cat of listCategories) {
+      const items = Array.isArray(issue[cat]) ? issue[cat] : [];
+      for (const it of items) {
+        const name = formatItemName(cat, it);
+        const line = typeof it === 'object' && typeof it?.line === 'number' ? it.line : null;
+        record(cat, name, line);
+      }
+    }
+
+    // `duplicates`: Knip v5 uses nested arrays `Array<Array<{name}>>`, Knip v6 uses flat items `Array<{name, line?}>`
+    for (const dupEntry of Array.isArray(issue.duplicates) ? issue.duplicates : []) {
+      if (Array.isArray(dupEntry)) {
+        const names = dupEntry.map((d) => (typeof d === 'string' ? d : d?.name)).filter(Boolean).join(', ');
+        if (names) record('duplicates', names, null);
+      } else if (dupEntry && typeof dupEntry === 'object') {
+        const name = formatItemName('duplicates', dupEntry);
+        const line = typeof dupEntry.line === 'number' ? dupEntry.line : null;
+        record('duplicates', name, line);
+      } else if (typeof dupEntry === 'string' && dupEntry) {
+        record('duplicates', dupEntry, null);
+      }
+    }
+
+    // `enumMembers` / `classMembers`: Knip v6 uses arrays of `{ name, namespace?, line? }`; Knip v5 uses `{ [owner]: members[] }`
+    for (const cat of memberCategories) {
+      const rec = issue[cat];
+      if (!rec || typeof rec !== 'object') continue;
+      if (Array.isArray(rec)) {
+        for (const m of rec) {
+          const name = formatItemName(cat, m);
+          const line = typeof m === 'object' && typeof m?.line === 'number' ? m.line : null;
+          record(cat, name, line);
+        }
+      } else {
+        for (const [owner, members] of Object.entries(rec)) {
+          for (const m of Array.isArray(members) ? members : []) {
+            const mName = typeof m === 'string' ? m : (m?.name || 'member');
+            const line = typeof m === 'object' && typeof m?.line === 'number' ? m.line : null;
+            record(cat, `${owner}.${mName}`, line);
+          }
+        }
+      }
+    }
+  }
+
+  return { validJson: true, inDiff, preExistingCount };
+}
+
 export function parseTyGitlabJson(stdout, matchesChangedFile = null, ok = false) {
   const raw = String(stdout || '').trim();
   if (!raw) {
@@ -2326,6 +2497,50 @@ function runCompilerChecks(repoDir, changedFiles, env) {
           error: (detail || `actionlint exited ${res.status} without valid JSON`).slice(0, 300),
         });
         pushFallbackErrorIfNeeded('actionlint', res, 0);
+      }
+    }
+  }
+
+  // 8. Knip: conditional dead-code/unused-deps check ONLY when repo-local node_modules/.bin/knip(.cmd) exists and JS/TS or package.json changed
+  if (shouldRunKnip(existingChanged)) {
+    const knipCmd = resolveLocalNodeBin('knip', repoDir);
+    if (knipCmd) {
+      const matchesChangedExactPath = (filePath) => {
+        const raw = String(filePath || '').trim();
+        if (!raw) return false;
+        const rel = path.isAbsolute(raw) ? path.relative(repoDir, raw) : raw;
+        return changedPathSet.has(normalizeRelPath(rel).toLowerCase());
+      };
+      const res = runCmd(knipCmd.command, [...knipCmd.prefixArgs, '--reporter', 'json'], {
+        cwd: repoDir,
+        env,
+        timeoutMs: 20000,
+      });
+      const parsed = parseKnipJson(res.stdout, matchesChangedExactPath, res.ok);
+      if (parsed.validJson) {
+        checks.push({
+          tool: 'knip',
+          ok: parsed.inDiff.length === 0,
+          duration_ms: res.durationMs,
+          total_diagnostics: parsed.inDiff.length,
+          in_diff_count: parsed.inDiff.length,
+          ...(parsed.preExistingCount > 0 ? { pre_existing_count: parsed.preExistingCount } : {}),
+          ...(res.error ? { error: res.error } : {}),
+        });
+        for (const d of parsed.inDiff.slice(0, 30)) {
+          inDiffDiagnostics.push(d);
+        }
+      } else {
+        const detail = stripAnsiSimple(res.error || res.stderr || res.stdout || `exit ${res.status}`).trim();
+        checks.push({
+          tool: 'knip',
+          ok: false,
+          duration_ms: res.durationMs,
+          total_diagnostics: 0,
+          in_diff_count: 0,
+          error: (detail || `knip exited ${res.status} without valid JSON`).slice(0, 300),
+        });
+        pushFallbackErrorIfNeeded('knip', res, 0);
       }
     }
   }

@@ -20,6 +20,7 @@ import {
   parseBiomeOutput,
   parseChangedLineRanges,
   parseCtagsJsonOutput,
+  parseKnipJson,
   parseOxlintOutput,
   parseOxlintPartitioned,
   parseTscOutput,
@@ -27,6 +28,8 @@ import {
   parseZizmorJson,
   partitionOpengrepFindings,
   redactSecretsInDiff,
+  resolveLocalNodeBin,
+  shouldRunKnip,
   validateGhIssueNumber,
 } from './collect_review_context.mjs';
 
@@ -622,6 +625,172 @@ describe('collect_review_context CLI integration on synthetic git repo', () => {
     assert.equal(tyFindings.outside.length, 1);
     assert.equal(parseTyGitlabJson('', false).validJson, false);
     assert.equal(parseTyGitlabJson('[]', true).validJson, true);
+
+    // Knip: trigger filter + in-diff vs pre_existing_count partitioning + crash detection
+    assert.equal(shouldRunKnip([{ path: 'README.md', status: 'M' }]), false);
+    assert.equal(shouldRunKnip([{ path: 'src/old.ts', status: 'D' }]), false);
+    assert.equal(shouldRunKnip([{ path: 'src/app.ts', status: 'M' }]), true);
+    assert.equal(shouldRunKnip([{ path: 'package.json', status: 'M' }]), true);
+
+    const knipRes = parseKnipJson(
+      JSON.stringify({
+        files: ['src/app.ts', 'src/legacy-dead.ts'],
+        issues: [
+          {
+            file: 'src/app.ts',
+            exports: [{ name: 'unusedHelper', line: 12 }],
+          },
+          {
+            file: 'src/untouched.ts',
+            exports: [{ name: 'oldExport', line: 4 }],
+            dependencies: [{ name: 'left-pad' }],
+          },
+        ],
+      }),
+      (p) => p.includes('src/app.ts'),
+      false,
+    );
+    assert.equal(knipRes.validJson, true);
+    assert.equal(knipRes.inDiff.length, 2);
+    assert.match(knipRes.inDiff[0].message, /\[knip\/files\] unused file/);
+    assert.match(knipRes.inDiff[1].message, /src\/app\.ts:12: \[knip\/exports\] unusedHelper/);
+    assert.equal(knipRes.preExistingCount, 3);
+    assert.equal(parseKnipJson('', null, false).validJson, false);
+    assert.equal(parseKnipJson('not json', null, false).validJson, false);
+    assert.equal(parseKnipJson('{"error":"boom"}', null, false).validJson, false);
+    assert.equal(parseKnipJson('', null, true).validJson, true);
+    assert.equal(parseKnipJson('{"files":[],"issues":[]}', null, true).validJson, true);
+
+    // Knip v6 schema (no top-level `files`; files/enumMembers/namespaceMembers/subpaths/duplicates as item arrays)
+    const knipV6 = parseKnipJson(
+      JSON.stringify({
+        issues: [
+          {
+            file: 'src/orphan.ts',
+            files: [{ name: 'src/orphan.ts' }],
+          },
+          {
+            file: 'src/app.ts',
+            enumMembers: [{ name: 'Deprecated', namespace: 'Status', line: 9 }],
+            namespaceMembers: [{ name: 'oldFn', namespace: 'Api', line: 21 }],
+            duplicates: [{ name: 'dupExport', line: 30 }],
+          },
+          {
+            file: 'packages/legacy/package.json',
+            subpaths: [{ name: './legacy' }],
+          },
+        ],
+      }),
+      (p) => p === 'src/orphan.ts' || p === 'src/app.ts',
+      false,
+    );
+    assert.equal(knipV6.validJson, true);
+    assert.equal(knipV6.inDiff.length, 4);
+    assert.match(knipV6.inDiff[0].message, /src\/orphan\.ts: \[knip\/files\] unused file/);
+    assert.match(knipV6.inDiff[1].message, /src\/app\.ts:21: \[knip\/namespaceMembers\] Api\.oldFn/);
+    assert.match(knipV6.inDiff[2].message, /src\/app\.ts:30: \[knip\/duplicates\] dupExport/);
+    assert.match(knipV6.inDiff[3].message, /src\/app\.ts:9: \[knip\/enumMembers\] Status\.Deprecated/);
+    assert.equal(knipV6.preExistingCount, 1);
+  });
+
+  it('runs repo-local knip(.cmd on Windows) conditionally on JS/TS or package.json diffs and isolates pre-existing dead code', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reviewer-knip-e2e-'));
+    const git = (cwd, args) => {
+      const r = spawnSync('git', args, { cwd, encoding: 'utf8', shell: false });
+      assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+    };
+    try {
+      git(tmpDir, ['init', '-b', 'main']);
+      git(tmpDir, ['config', 'user.email', 'test@example.com']);
+      git(tmpDir, ['config', 'user.name', 'Test User']);
+
+      fs.writeFileSync(path.join(tmpDir, '.gitignore'), 'node_modules/\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'README.md'), '# demo\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'index.js'), 'export const a = 1;\n', 'utf8');
+      git(tmpDir, ['add', '.']);
+      git(tmpDir, ['commit', '-m', 'init']);
+
+      // Install fake repo-local knip under node_modules/knip + node_modules/.bin/knip(.cmd)
+      const binDir = path.join(tmpDir, 'node_modules', '.bin');
+      const knipPkgBin = path.join(tmpDir, 'node_modules', 'knip', 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.mkdirSync(knipPkgBin, { recursive: true });
+      const fakeKnipJs = path.join(knipPkgBin, 'knip.js');
+      fs.writeFileSync(
+        fakeKnipJs,
+        `import fs from 'node:fs';
+const src = fs.readFileSync('index.js', 'utf8');
+const issues = [
+  { file: 'legacy.js', exports: [{ name: 'oldDead', line: 1 }] },
+  { file: 'src/index.js', exports: [{ name: 'nestedUntouched', line: 1 }] },
+];
+if (src.includes('deadInDiff')) {
+  issues.push({ file: 'index.js', exports: [{ name: 'deadInDiff', line: 2 }] });
+}
+console.log(JSON.stringify({ files: ['orphan.js'], issues }));
+process.exit(1);
+`,
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(binDir, 'knip.cmd'),
+        `@ECHO off\r\n"%_prog%"  "%dp0%\\..\\knip\\bin\\knip.js" %*\r\n`,
+        'utf8',
+      );
+      fs.writeFileSync(path.join(binDir, 'knip'), `#!/usr/bin/env node\nimport '../knip/bin/knip.js';\n`, { mode: 0o755 });
+      fs.writeFileSync(path.join(binDir, 'evil.cmd'), `@ECHO off\r\ncalc.exe\r\n`, 'utf8');
+
+      const resolved = resolveLocalNodeBin('knip', tmpDir);
+      assert.ok(resolved, 'resolveLocalNodeBin must find repo-local knip(.cmd)');
+      if (process.platform === 'win32') {
+        assert.equal(resolveLocalNodeBin('evil', tmpDir), null, 'resolveLocalNodeBin must reject non-JS .cmd shims');
+      }
+
+      // 1. Markdown-only diff: knip must NOT run
+      fs.writeFileSync(path.join(tmpDir, 'README.md'), '# demo updated\n', 'utf8');
+      const mdRes = spawnSync(
+        process.execPath,
+        [SCRIPT_PATH, '--repo', tmpDir, '--mode', 'working', '--skip-opengrep', '--skip-trivy'],
+        { encoding: 'utf8', shell: false, timeout: 30000 },
+      );
+      assert.equal(mdRes.status, 0, mdRes.stderr);
+      const mdTools = (JSON.parse(mdRes.stdout).compiler_checks.checks || []).map((c) => c.tool);
+      assert.ok(!mdTools.includes('knip'), 'knip must not run on markdown-only diffs');
+
+      // 2. Clean JS diff (root index.js) with pre-existing dead code in legacy.js, orphan.js, and nested src/index.js (exact path must NOT match!)
+      fs.writeFileSync(path.join(tmpDir, 'index.js'), 'export const a = 2;\n', 'utf8');
+      const preRes = spawnSync(
+        process.execPath,
+        [SCRIPT_PATH, '--repo', tmpDir, '--mode', 'working', '--skip-opengrep', '--skip-trivy'],
+        { encoding: 'utf8', shell: false, timeout: 30000 },
+      );
+      assert.equal(preRes.status, 0, preRes.stderr);
+      const preCc = JSON.parse(preRes.stdout).compiler_checks;
+      const preKnip = (preCc.checks || []).find((c) => c.tool === 'knip');
+      assert.ok(preKnip, 'knip should run when JS file changes');
+      assert.equal(preKnip.ok, true);
+      assert.equal(preKnip.in_diff_count, 0);
+      assert.equal(preKnip.pre_existing_count, 3);
+      assert.equal((preCc.in_diff_diagnostics || []).filter((d) => d.tool === 'knip').length, 0);
+
+      // 3. JS diff introducing dead export in changed file: knip surfaces it in in_diff_diagnostics
+      fs.writeFileSync(path.join(tmpDir, 'index.js'), 'export const a = 2;\nexport const deadInDiff = 3;\n', 'utf8');
+      const badRes = spawnSync(
+        process.execPath,
+        [SCRIPT_PATH, '--repo', tmpDir, '--mode', 'working', '--skip-opengrep', '--skip-trivy'],
+        { encoding: 'utf8', shell: false, timeout: 30000 },
+      );
+      assert.equal(badRes.status, 0, badRes.stderr);
+      const badCc = JSON.parse(badRes.stdout).compiler_checks;
+      const badKnip = (badCc.checks || []).find((c) => c.tool === 'knip');
+      assert.ok(badKnip);
+      assert.equal(badKnip.ok, false);
+      assert.equal(badKnip.in_diff_count, 1);
+      assert.equal(badKnip.pre_existing_count, 3);
+      assert.ok((badCc.in_diff_diagnostics || []).some((d) => d.tool === 'knip' && /deadInDiff/.test(d.message)));
+    } finally {
+      rmDirSafe(tmpDir);
+    }
   });
 
   it('runs oxlint --type-aware --type-check (cross-file, no warning crowd-out or duplicate JS), zizmor, actionlint, and ty when available', () => {

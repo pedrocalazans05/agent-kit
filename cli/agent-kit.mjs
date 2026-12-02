@@ -34,6 +34,8 @@ export const DOCTOR_TOOLS = [
   { name: 'actionlint', required: false, installWin: 'winget install rhysd.actionlint' },
   { name: 'ty', required: false, installWin: 'winget install astral-sh.ty' },
   { name: 'rtk', required: false, installWin: 'winget install rtk-ai.rtk' },
+  { name: 'hurl', required: false, installWin: 'winget install Orange-OpenSource.Hurl' },
+  { name: 'duckdb', required: false, installWin: 'winget install DuckDB.cli' },
   { name: 'uv', required: false, installWin: 'winget install astral-sh.uv' },
 ];
 
