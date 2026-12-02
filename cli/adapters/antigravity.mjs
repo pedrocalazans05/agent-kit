@@ -165,7 +165,7 @@ export function installAntigravity(ctx, opts = {}) {
     writeJsonMerged(
       path.join(geminiConfigDir, 'mcp_config.json'),
       (existing) => {
-        const nextServers = { ...(existing.mcpServers || {}) };
+        const nextServers = { ...existing.mcpServers };
         delete nextServers['codebase-memory-mcp'];
         delete nextServers['memory-decisions'];
         nextServers.context7 = context7Server;

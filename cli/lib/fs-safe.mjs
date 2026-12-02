@@ -100,6 +100,10 @@ export function writeTextIfChanged(targetPath, content, opts = {}) {
   const stat = lstatSafe(targetPath);
   const existed = Boolean(stat);
 
+  if (stat && !stat.isSymbolicLink() && stat.isDirectory()) {
+    throw new Error(`Expected file at ${targetPath}, found directory`);
+  }
+
   if (stat && !stat.isSymbolicLink() && stat.isFile()) {
     const existing = fs.readFileSync(targetPath, 'utf8');
     if (existing === content) {
@@ -112,8 +116,6 @@ export function writeTextIfChanged(targetPath, content, opts = {}) {
     ensureDir(path.dirname(targetPath), opts);
     if (stat && stat.isSymbolicLink()) {
       fs.unlinkSync(targetPath);
-    } else if (stat && stat.isDirectory()) {
-      throw new Error(`Expected file at ${targetPath}, found directory`);
     }
     fs.writeFileSync(targetPath, content, 'utf8');
   }
@@ -130,8 +132,16 @@ export function writeTextIfChanged(targetPath, content, opts = {}) {
  */
 export function writeJsonMerged(targetPath, mergeFn, opts = {}) {
   const stat = lstatSafe(targetPath);
+  let readableFile = Boolean(stat && stat.isFile());
+  if (!readableFile && stat && stat.isSymbolicLink()) {
+    try {
+      readableFile = fs.statSync(targetPath).isFile();
+    } catch {
+      readableFile = false;
+    }
+  }
   let existing = {};
-  if (stat && stat.isFile()) {
+  if (readableFile) {
     const raw = fs.readFileSync(targetPath, 'utf8').trim();
     if (raw.length > 0) {
       try {
@@ -264,17 +274,23 @@ export function mergeTomlSections(existingToml, desiredSections, { removeSection
       continue;
     }
 
-    const tripleMatch = line.match(/("""|''')/);
-    if (tripleMatch) {
-      const q = tripleMatch[1];
-      const firstIdx = line.indexOf(q);
-      const secondIdx = line.indexOf(q, firstIdx + 3);
-      if (secondIdx === -1) {
-        inTripleQuote = q;
+    const trimmedLine = line.trimStart();
+    if (!trimmedLine.startsWith('#')) {
+      const tripleMatch = line.match(/("""|''')/);
+      if (tripleMatch) {
+        const q = tripleMatch[1];
+        const firstIdx = line.indexOf(q);
+        const hashIdx = line.indexOf('#');
+        if (hashIdx === -1 || firstIdx < hashIdx) {
+          const secondIdx = line.indexOf(q, firstIdx + 3);
+          if (secondIdx === -1) {
+            inTripleQuote = q;
+          }
+        }
       }
     }
 
-    const headerMatch = line.match(/^\s*\[([^\[\]]+)\]\s*(?:#.*)?$/);
+    const headerMatch = line.match(/^\s*\[([^[\]]+)\]\s*(?:#.*)?$/);
     if (headerMatch) {
       sections.push(current);
       current = { name: headerMatch[1].trim(), lines: [line] };

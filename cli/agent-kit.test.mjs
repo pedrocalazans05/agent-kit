@@ -8,6 +8,8 @@ import { installAntigravity } from './adapters/antigravity.mjs';
 import { installClaude } from './adapters/claude.mjs';
 import { installCodex } from './adapters/codex.mjs';
 import {
+  buildDoctorSearchPath,
+  buildWingetInstallArgs,
   computeUserPathUpdate,
   DOCTOR_TOOLS,
   detectInstalledHarnesses,
@@ -19,8 +21,8 @@ import {
   runDoctor,
   runInstall,
 } from './agent-kit.mjs';
-import { parseDotEnv, resolveRuntimeContext } from './lib/env.mjs';
-import { ensureDirLink, mergeTomlSections, syncManagedBlock, writeTextIfChanged } from './lib/fs-safe.mjs';
+import { getEnvVar, parseDotEnv, resolveRuntimeContext } from './lib/env.mjs';
+import { ensureDirLink, mergeTomlSections, syncManagedBlock, writeJsonMerged, writeTextIfChanged } from './lib/fs-safe.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -334,10 +336,12 @@ command = "old"
 
   const devToml = fs.readFileSync(path.join(codexDir, 'agents', 'dev.toml'), 'utf8');
   assert.ok(devToml.includes('[mcp_servers.context7]'));
+  assert.ok(devToml.includes('bearer_token_env_var = "CONTEXT7_API_KEY"'));
   assert.equal(devToml.includes('codebase-memory-mcp'), false);
   assert.equal(devToml.includes('memory-decisions'), false);
   const reviewerToml = fs.readFileSync(path.join(codexDir, 'agents', 'reviewer.toml'), 'utf8');
   assert.ok(reviewerToml.includes('[mcp_servers.context7]'));
+  assert.ok(reviewerToml.includes('bearer_token_env_var = "CONTEXT7_API_KEY"'));
   assert.equal(reviewerToml.includes('codebase-memory-mcp'), false);
   assert.equal(reviewerToml.includes('memory-decisions'), false);
 
@@ -819,4 +823,113 @@ test('ensureSystemOneInstalled supports --skip-system-one, dry-run, clone+instal
   assert.equal(calls[0][0], 'git');
   assert.equal(calls[0][1][2], 'pull');
   assert.equal(calls[1][0], 'powershell.exe');
+});
+
+test('fs-safe and CLI regressions: dir target guard, symlink JSON merge, TOML comments with triple quotes, dead --file removal, Windows doctor PATH/re-eval', (t) => {
+  const home = makeTempHome(t);
+
+  // 1. writeTextIfChanged must reject directory targets BEFORE renaming/backing them up
+  const dirTarget = path.join(home, 'existing-dir');
+  fs.mkdirSync(dirTarget, { recursive: true });
+  fs.writeFileSync(path.join(dirTarget, 'keep.txt'), 'safe', 'utf8');
+  assert.throws(() => writeTextIfChanged(dirTarget, 'hello'), /found directory/);
+  assert.ok(fs.existsSync(path.join(dirTarget, 'keep.txt')), 'directory must remain untouched in place');
+  assert.equal(fs.readdirSync(home).some((n) => n.startsWith('existing-dir.bak.')), false);
+
+  // 2. mergeTomlSections ignores triple quotes inside comments
+  const commentedToml = `# """ comment with triple quotes\n[mcp_servers.context7]\nenabled = false\nurl = "https://old.example"\n\n[user.keep]\nflag = 1\n`;
+  const mergedCommented = mergeTomlSections(commentedToml, {
+    'mcp_servers.context7': {
+      defaultEnabled: true,
+      render: (enabled) => `[mcp_servers.context7]\nurl = "https://mcp.context7.com/mcp"\nenabled = ${enabled}`,
+    },
+  });
+  assert.match(mergedCommented, /\[mcp_servers\.context7\]\nurl = "https:\/\/mcp\.context7\.com\/mcp"\nenabled = false/);
+  assert.ok(mergedCommented.includes('[user.keep]\nflag = 1'));
+
+  // 3. writeJsonMerged preserves existing keys when target is a symlink to a JSON file (when OS allows file symlinks)
+  const realJson = path.join(home, 'real.json');
+  const linkJson = path.join(home, 'link.json');
+  fs.writeFileSync(realJson, JSON.stringify({ keepMe: true }), 'utf8');
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(realJson, linkJson, 'file');
+    symlinkCreated = true;
+  } catch (err) {
+    if (err.code !== 'EPERM' && err.code !== 'EACCES') throw err;
+  }
+  if (symlinkCreated) {
+    writeJsonMerged(linkJson, (existing) => ({ ...existing, added: 1 }));
+    const parsed = JSON.parse(fs.readFileSync(linkJson, 'utf8'));
+    assert.deepEqual(parsed, { keepMe: true, added: 1 });
+  }
+
+  // 4. Dead --file flag is rejected
+  assert.throws(() => parseCliArgs(['install', '--file', 'foo.md']), /Unknown option: --file/);
+
+  // 5. Case-insensitive env lookup & Windows Registry PATH expansion in buildDoctorSearchPath
+  assert.equal(getEnvVar({ Path: 'C:\\Tools', AppData: 'C:\\Users\\X\\AppData\\Roaming' }, 'PATH'), 'C:\\Tools');
+  assert.equal(getEnvVar({ AppData: 'C:\\Users\\X\\AppData\\Roaming' }, 'APPDATA'), 'C:\\Users\\X\\AppData\\Roaming');
+
+  const regToolsDir = path.join(home, 'reg-tools');
+  fs.mkdirSync(regToolsDir, { recursive: true });
+  const ctxReg = resolveRuntimeContext({
+    repoRoot: REPO_ROOT,
+    homeDir: home,
+    env: { Path: '', UserProfile: home, AppData: path.join(home, 'Roaming') },
+    dotEnv: {},
+  });
+  const searchPath = buildDoctorSearchPath(ctxReg, {
+    platform: 'win32',
+    includeRegistryPath: true,
+    regRunner: (args) => {
+      if (args[1] === 'HKCU\\Environment') {
+        return { status: 0, stdout: `HKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\reg-tools\r\n`, stderr: '' };
+      }
+      return { status: 1, stdout: '', stderr: '' };
+    },
+  });
+  assert.ok(searchPath.toLowerCase().includes(regToolsDir.toLowerCase()), `Expected expanded Registry PATH in: ${searchPath}`);
+
+  // 6. buildWingetInstallArgs uses --exact --id and runDoctor --bootstrap --apply re-evaluates after install
+  assert.deepEqual(buildWingetInstallArgs('winget install DuckDB.cli'), [
+    'install',
+    '--exact',
+    '--id',
+    'DuckDB.cli',
+    '--accept-package-agreements',
+    '--accept-source-agreements',
+  ]);
+  assert.equal(buildWingetInstallArgs('npm install -g oxlint'), null);
+
+  const dynBin = path.join(home, 'dyn-bin');
+  fs.mkdirSync(dynBin, { recursive: true });
+  const ctxDoc = resolveRuntimeContext({
+    repoRoot: REPO_ROOT,
+    homeDir: home,
+    env: { Path: dynBin },
+    dotEnv: {},
+  });
+  const installedIds = [];
+  const docAfter = runDoctor(
+    ctxDoc,
+    { bootstrap: true, apply: true, dryRun: false },
+    {
+      platform: 'win32',
+      regRunner: () => ({ status: 1, stdout: '', stderr: '' }),
+      wingetRunner: (args) => {
+        const idIdx = args.indexOf('--id');
+        const pkgId = idIdx !== -1 ? args[idIdx + 1] : '';
+        installedIds.push(pkgId);
+        if (pkgId === 'DuckDB.cli') {
+          fs.writeFileSync(path.join(dynBin, 'duckdb.exe'), 'stub', 'utf8');
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    },
+  );
+  assert.ok(installedIds.includes('DuckDB.cli'));
+  const duckdbCheck = docAfter.checks.find((c) => c.name === 'duckdb');
+  assert.equal(duckdbCheck?.ok, true, 'runDoctor must re-evaluate newly installed tools instead of reporting stale MISS');
+  assert.equal(docAfter.missingOptional.some((c) => c.name === 'duckdb'), false);
 });

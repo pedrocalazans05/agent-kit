@@ -32,7 +32,7 @@ node cli/agent-kit.mjs doctor --bootstrap
 - `node cli/agent-kit.mjs update [--harness antigravity,codex,claude | --all] [--skip-pull] [--dry-run] [--no-backup]`
   - Runs `git -C <repo> pull --ff-only` and re-applies `install`.
 - `node cli/agent-kit.mjs doctor [--bootstrap] [--apply]`
-  - Checks required/optional CLIs (`node`, `git`, `gh`, `rg`, `fd`, `tokei`, `biome`, `oxlint`, `jq`, `yq`, `ast-grep`, `ctags`, `trivy`, `opengrep`, `uv`) and `.env` assets.
+  - Checks required/optional CLIs (`node`, `git`, `gh`, `rg`, `fd`, `tokei`, `biome`, `oxlint`, `tsgolint`, `jq`, `yq`, `ast-grep`, `ctags`, `trivy`, `opengrep`, `zizmor`, `actionlint`, `ty`, `rtk`, `hurl`, `duckdb`, `uv`) and `.env` assets.
 
 ## Testing & Secret Hygiene
 

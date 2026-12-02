@@ -3,11 +3,11 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { installAntigravity } from './adapters/antigravity.mjs';
 import { installClaude } from './adapters/claude.mjs';
 import { installCodex } from './adapters/codex.mjs';
-import { findExecutableInPath, resolveRuntimeContext } from './lib/env.mjs';
+import { findExecutableInPath, getEnvVar, resolveRuntimeContext } from './lib/env.mjs';
 import { formatBackupTimestamp } from './lib/fs-safe.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -52,7 +52,6 @@ export function parseCliArgs(argv) {
     bootstrap: false,
     apply: false,
     path: false,
-    file: null,
     help: false,
   };
 
@@ -67,13 +66,7 @@ export function parseCliArgs(argv) {
     else if (arg === '--apply') flags.apply = true;
     else if (arg === '--path') flags.path = true;
     else if (arg === '--help' || arg === '-h') flags.help = true;
-    else if (arg === '--file') {
-      const val = args[++i];
-      if (!val) throw new Error('--file requires a path');
-      flags.file = val;
-    } else if (arg.startsWith('--file=')) {
-      flags.file = arg.slice('--file='.length);
-    } else if (arg === '--harness') {
+    else if (arg === '--harness') {
       const val = args[++i];
       if (!val) throw new Error('--harness requires a comma-separated value');
       flags.harnesses.push(...val.split(',').map((s) => s.trim()).filter(Boolean));
@@ -93,9 +86,10 @@ export function detectInstalledHarnesses(ctx, { envPath } = {}) {
   if (envPath !== undefined) {
     searchPath = envPath;
   } else {
-    const basePath = ctx.env?.PATH ?? ctx.env?.Path ?? '';
-    const npmBinDir = process.platform === 'win32' && ctx.env?.APPDATA
-      ? path.join(ctx.env.APPDATA, 'npm')
+    const basePath = getEnvVar(ctx.env, 'PATH') ?? '';
+    const appData = getEnvVar(ctx.env, 'APPDATA');
+    const npmBinDir = process.platform === 'win32' && appData
+      ? path.join(appData, 'npm')
       : '';
     searchPath = npmBinDir && !basePath.toLowerCase().includes(npmBinDir.toLowerCase())
       ? (basePath ? `${basePath}${path.delimiter}${npmBinDir}` : npmBinDir)
@@ -281,8 +275,8 @@ export function ensureSystemOneInstalled(
   } = {},
 ) {
   const defaultSiblingDir = path.join(path.dirname(ctx.repoRoot), 'system-one');
-  const targetDir = installDir || ctx.env?.S1_HOME || defaultSiblingDir;
-  const targetRepo = repoUrl || ctx.env?.SYSTEM_ONE_REPO || SYSTEM_ONE_DEFAULT_REPO;
+  const targetDir = installDir || getEnvVar(ctx.env, 'S1_HOME') || defaultSiblingDir;
+  const targetRepo = repoUrl || getEnvVar(ctx.env, 'SYSTEM_ONE_REPO') || SYSTEM_ONE_DEFAULT_REPO;
 
   if (skipSystemOne) {
     return { status: 'skipped', reason: 'disabled via --skip-system-one', installDir: targetDir };
@@ -349,25 +343,148 @@ export function ensureSystemOneInstalled(
   return { status: 'installed', installDir: targetDir, repoUrl: targetRepo, warnings };
 }
 
-export function runDoctor(ctx, flags) {
-  const envPath = ctx.env.PATH || process.env.PATH || '';
-  const npmBinDir = process.platform === 'win32' && ctx.env.APPDATA ? path.join(ctx.env.APPDATA, 'npm') : '';
-  const doctorSearchPath = npmBinDir && !envPath.toLowerCase().includes(npmBinDir.toLowerCase())
-    ? `${envPath}${path.delimiter}${npmBinDir}`
-    : envPath;
-
-  const checks = DOCTOR_TOOLS.map((tool) => {
-    const found = findExecutableInPath(tool.name, doctorSearchPath);
-    return { ...tool, ok: Boolean(found), path: found };
+function expandWindowsEnvVars(raw, env) {
+  return String(raw || '').replace(/%([^%]+)%/g, (match, name) => {
+    const val = getEnvVar(env, name) ?? getEnvVar(process.env, name);
+    return val !== undefined ? String(val) : match;
   });
+}
+
+export function buildDoctorSearchPath(
+  ctx,
+  { platform = process.platform, regRunner = null, includeRegistryPath = null } = {},
+) {
+  const ctxPath = getEnvVar(ctx.env, 'PATH');
+  const basePath = ctxPath !== undefined ? ctxPath : (getEnvVar(process.env, 'PATH') || '');
+  const sep = platform === 'win32' ? ';' : ':';
+  const rawEntries = String(basePath).split(sep).filter(Boolean);
+
+  if (platform === 'win32') {
+    const appData = getEnvVar(ctx.env, 'APPDATA');
+    if (appData) {
+      rawEntries.push(path.join(appData, 'npm'));
+    }
+    const localAppData = getEnvVar(ctx.env, 'LOCALAPPDATA');
+    if (localAppData) {
+      const wingetLinks = path.join(localAppData, 'Microsoft', 'WinGet', 'Links');
+      if (fs.existsSync(wingetLinks)) rawEntries.push(wingetLinks);
+    }
+
+    const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT);
+    const isIsolatedHome = path.resolve(ctx.homeDir).toLowerCase() !== path.resolve(os.homedir()).toLowerCase();
+    const shouldQueryReg =
+      includeRegistryPath !== null
+        ? Boolean(includeRegistryPath)
+        : Boolean(regRunner) || (!isTestEnv && !isIsolatedHome);
+
+    if (shouldQueryReg) {
+      const runReg = regRunner || defaultRegRunner;
+      for (const regKey of [
+        'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',
+        'HKCU\\Environment',
+      ]) {
+        const q = runReg(['query', regKey, '/v', 'Path']);
+        if (!q.error && q.status === 0) {
+          const parsed = parseRegQueryPathOutput(q.stdout);
+          if (parsed.matched && parsed.value) {
+            const expanded = expandWindowsEnvVars(parsed.value, ctx.env);
+            for (const part of expanded.split(';').map((s) => s.trim()).filter(Boolean)) {
+              rawEntries.push(part);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const merged = [];
+  const seen = new Set();
+  for (const dir of rawEntries) {
+    const key = platform === 'win32' ? normalizePathEntry(dir) : dir.trim().replace(/\/+$/, '');
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(dir.trim());
+  }
+  return merged.join(sep);
+}
+
+export function buildWingetInstallArgs(installWin) {
+  const parts = String(installWin || '').trim().split(/\s+/);
+  if (parts.length >= 3 && parts[0].toLowerCase() === 'winget' && parts[1].toLowerCase() === 'install') {
+    return [
+      'install',
+      '--exact',
+      '--id',
+      parts[2],
+      ...parts.slice(3),
+      '--accept-package-agreements',
+      '--accept-source-agreements',
+    ];
+  }
+  return null;
+}
+
+export function runDoctor(ctx, flags, { wingetRunner = null, regRunner = null, platform = process.platform } = {}) {
+  const resolveSearchPath = () => buildDoctorSearchPath(ctx, { platform, regRunner });
+  const evaluate = (searchPath) => {
+    const checks = DOCTOR_TOOLS.map((tool) => {
+      const found = findExecutableInPath(tool.name, searchPath);
+      return { ...tool, ok: Boolean(found), path: found };
+    });
+    const harnessChecks = detectInstalledHarnesses(ctx, { envPath: searchPath }).map((h) => ({
+      ...h,
+      ok: h.installed,
+    }));
+    const missingRequired = checks.filter((c) => c.required && !c.ok);
+    const missingOptional = checks.filter((c) => !c.required && !c.ok);
+    return { checks, harnessChecks, missingRequired, missingOptional };
+  };
+
+  let doctorSearchPath = resolveSearchPath();
+  let state = evaluate(doctorSearchPath);
+
+  if (flags.bootstrap && flags.apply && !flags.dryRun) {
+    let installedAny = false;
+    const runWinget =
+      wingetRunner ||
+      ((args) =>
+        spawnSync('winget', args, {
+          stdio: 'inherit',
+          windowsHide: true,
+          shell: false,
+        }));
+    for (const tool of [...state.missingRequired, ...state.missingOptional]) {
+      const wingetArgs = buildWingetInstallArgs(tool.installWin);
+      if (wingetArgs) {
+        console.log(`Installing ${tool.name}: winget ${wingetArgs.slice(0, 4).join(' ')}`);
+        runWinget(wingetArgs);
+        installedAny = true;
+      }
+    }
+    if (installedAny) {
+      doctorSearchPath = resolveSearchPath();
+      state = evaluate(doctorSearchPath);
+    }
+  }
+
+  let pathResult = null;
+  if ((flags.bootstrap && flags.apply) || flags.path) {
+    pathResult = ensureBinInUserPath(ctx, {
+      dryRun: flags.dryRun,
+      apply: Boolean(flags.apply),
+      regRunner,
+      platform,
+    });
+  }
 
   const binDir = path.join(ctx.repoRoot, 'bin');
-  const binInProcessPath = envPath
-    .split(path.delimiter)
-    .some((p) => normalizePathEntry(p) === normalizePathEntry(binDir));
-  let binInUserPath = binInProcessPath;
-  if (!binInUserPath && process.platform === 'win32' && !process.env.NODE_TEST_CONTEXT) {
-    const q = defaultRegRunner(['query', 'HKCU\\Environment', '/v', 'Path']);
+  const sep = platform === 'win32' ? ';' : ':';
+  let binInUserPath =
+    pathResult?.status === 'updated' ||
+    pathResult?.status === 'unchanged' ||
+    doctorSearchPath.split(sep).some((p) => normalizePathEntry(p) === normalizePathEntry(binDir));
+  if (!binInUserPath && platform === 'win32' && (!process.env.NODE_TEST_CONTEXT || regRunner)) {
+    const q = (regRunner || defaultRegRunner)(['query', 'HKCU\\Environment', '/v', 'Path']);
     if (!q.error && q.status === 0) {
       const parsed = parseRegQueryPathOutput(q.stdout);
       binInUserPath = parsed.matched && !computeUserPathUpdate(parsed.value, binDir).changed;
@@ -380,36 +497,14 @@ export function runDoctor(ctx, flags) {
     { name: 'agent-kit bin PATH', required: false, ok: binInUserPath, path: binDir },
   ];
 
-  const harnessChecks = detectInstalledHarnesses(ctx, { envPath: doctorSearchPath }).map((h) => ({
-    ...h,
-    ok: h.installed,
-  }));
-
-  const missingRequired = checks.filter((c) => c.required && !c.ok);
-  const missingOptional = checks.filter((c) => !c.required && !c.ok);
-
-  if (flags.bootstrap && flags.apply && !flags.dryRun) {
-    for (const tool of [...missingRequired, ...missingOptional]) {
-      if (tool.installWin.startsWith('winget ')) {
-        const parts = tool.installWin.split(' ');
-        console.log(`Installing ${tool.name}: ${tool.installWin}`);
-        spawnSync(parts[0], [...parts.slice(1), '--accept-package-agreements', '--accept-source-agreements'], {
-          stdio: 'inherit',
-          windowsHide: true,
-        });
-      }
-    }
-  }
-
-  let pathResult = null;
-  if ((flags.bootstrap && flags.apply) || flags.path) {
-    pathResult = ensureBinInUserPath(ctx, {
-      dryRun: flags.dryRun,
-      apply: Boolean(flags.apply),
-    });
-  }
-
-  return { checks, envChecks, harnessChecks, missingRequired, missingOptional, pathResult };
+  return {
+    checks: state.checks,
+    envChecks,
+    harnessChecks: state.harnessChecks,
+    missingRequired: state.missingRequired,
+    missingOptional: state.missingOptional,
+    pathResult,
+  };
 }
 
 function printInstallReports(reports, dryRun) {
@@ -539,7 +634,12 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   if (command === 'update') {
+    let headChanged = false;
     if (!flags.skipPull && !flags.dryRun) {
+      const beforeHead = spawnSync('git', ['-C', ctx.repoRoot, 'rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+        windowsHide: true,
+      }).stdout?.trim() || '';
       const pull = spawnSync('git', ['-C', ctx.repoRoot, 'pull', '--ff-only'], {
         stdio: 'inherit',
         windowsHide: true,
@@ -547,9 +647,36 @@ export function main(argv = process.argv.slice(2)) {
       if (pull.status !== 0) {
         throw new Error(`git pull --ff-only failed with exit code ${pull.status}`);
       }
+      const afterHead = spawnSync('git', ['-C', ctx.repoRoot, 'rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+        windowsHide: true,
+      }).stdout?.trim() || '';
+      headChanged = Boolean(beforeHead && afterHead && beforeHead !== afterHead);
     } else if (flags.dryRun && !flags.skipPull) {
       console.log(`[dry-run] Would run: git -C "${ctx.repoRoot}" pull --ff-only`);
     }
+
+    // Re-exec the updated CLI when git pull advanced HEAD so newly pulled adapters/code run immediately
+    if (headChanged) {
+      const forwardArgs = ['install'];
+      if (flags.harnesses.length > 0) forwardArgs.push('--harness', flags.harnesses.join(','));
+      if (flags.all) forwardArgs.push('--all');
+      if (flags.dryRun) forwardArgs.push('--dry-run');
+      if (flags.noBackup) forwardArgs.push('--no-backup');
+      if (flags.skipPull) forwardArgs.push('--skip-pull');
+      if (flags.skipSystemOne) forwardArgs.push('--skip-system-one');
+      if (flags.path) forwardArgs.push('--path');
+      const reexec = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...forwardArgs], {
+        stdio: 'inherit',
+        windowsHide: true,
+        shell: false,
+      });
+      if (reexec.error) {
+        throw new Error(`Failed to re-exec updated agent-kit CLI: ${reexec.error.message}`);
+      }
+      return reexec.status ?? 1;
+    }
+
     const reports = runInstall(ctx, flags);
     printInstallReports(reports, flags.dryRun);
     const pathResult = ensureBinInUserPath(ctx, { dryRun: flags.dryRun, apply: true });
@@ -575,8 +702,14 @@ export function main(argv = process.argv.slice(2)) {
   throw new Error(`Unknown command: ${command}`);
 }
 
-const isEntrypoint =
-  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  const selfPath = path.resolve(fileURLToPath(import.meta.url));
+  const entryPath = path.resolve(process.argv[1]);
+  return process.platform === 'win32'
+    ? selfPath.toLowerCase() === entryPath.toLowerCase()
+    : selfPath === entryPath;
+})();
 
 if (isEntrypoint) {
   try {

@@ -36,6 +36,7 @@ function renderCodexAgentToml(ctx, name) {
   lines.push(
     '',
     '[mcp_servers.context7]',
+    'bearer_token_env_var = "CONTEXT7_API_KEY"',
     'url = "https://mcp.context7.com/mcp"',
     'enabled = true',
   );
@@ -77,7 +78,7 @@ export function installCodex(ctx, opts = {}) {
     writeJsonMerged(
       path.join(codexDir, 'hooks.json'),
       (existing) => {
-        const nextHooks = { ...(existing.hooks || {}) };
+        const nextHooks = { ...existing.hooks };
         delete nextHooks.SubagentStart;
         delete nextHooks.SubagentStop;
         nextHooks.SessionStart = [{ hooks: [hookDef] }];

@@ -39,7 +39,21 @@ function firstExistingPath(candidates) {
   return null;
 }
 
-export function findExecutableInPath(name, envPath = process.env.PATH || '') {
+export function getEnvVar(env, key) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(env, key) && env[key] !== undefined) {
+    return env[key];
+  }
+  const target = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && v !== undefined) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+export function findExecutableInPath(name, envPath = getEnvVar(process.env, 'PATH') || '') {
   const isWin = process.platform === 'win32';
   const exts = isWin ? ['.exe', '.cmd', '.bat', ''] : [''];
   const dirs = envPath.split(path.delimiter).filter(Boolean);
@@ -73,7 +87,7 @@ export function resolveRuntimeContext({
   const mergedEnv = { ...fileEnv, ...Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined && v !== '')) };
 
   const opengrepRulesDir =
-    mergedEnv.OPENGREP_RULES_DIR ||
+    getEnvVar(mergedEnv, 'OPENGREP_RULES_DIR') ||
     firstExistingPath([
       'D:\\Development\\opengrep-rules',
       path.join(resolvedHomeDir, 'opengrep-rules'),
@@ -84,7 +98,7 @@ export function resolveRuntimeContext({
   return {
     repoRoot: resolvedRepoRoot,
     homeDir: resolvedHomeDir,
-    context7ApiKey: mergedEnv.CONTEXT7_API_KEY || '',
+    context7ApiKey: getEnvVar(mergedEnv, 'CONTEXT7_API_KEY') || '',
     opengrepRulesDir,
     env: mergedEnv,
   };
