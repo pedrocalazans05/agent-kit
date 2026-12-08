@@ -4,4 +4,4 @@ trigger: always_on
 
 # Workspace & Document Location
 
-When creating new projects or standalone documents outside an active workspace (unless the user explicitly specifies another path), always create them inside a subdirectory of `D:\Development` (`D:/Development/<name>`), rather than `tmp`, `.gemini`, `Desktop`, or `%USERPROFILE%`.
+When creating new projects or standalone documents outside an active workspace, never create them inside `tmp`, `.gemini`, Antigravity internal folders, `Desktop`, or directly in `%USERPROFILE%`; ask the user for the target directory if none was specified.
